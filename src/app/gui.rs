@@ -206,6 +206,7 @@ impl App for ObamifyApp {
             self.run_gpu(rs);
 
             if self.gui.animate {
+                let was_settled = self.sim.is_settled();
                 if self.gif_recorder.is_recording() {
                     if self.gif_recorder.no_inflight() {
                         if let Err(e) = self.get_color_image_data(device, &rs.queue) {
@@ -223,6 +224,9 @@ impl App for ObamifyApp {
                             }
 
                             self.gif_recorder.frame_count += 1;
+                            if self.sim.is_settled() {
+                                self.gif_recorder.settled_frames += 1;
+                            }
 
                             if self.gif_recorder.should_stop() {
                                 // finish recording
@@ -245,12 +249,16 @@ impl App for ObamifyApp {
                         Ok(false) => { /* not ready yet */ }
                     }
                 } else {
-                    self.sim.update(&mut self.seeds, self.size.0);
+                    let dt = ctx.input(|i| i.stable_dt);
+                    let dt = if dt > 0.0 { dt } else { 1.0 / 60.0 };
+                    self.sim.update_dt(&mut self.seeds, self.size.0, dt);
                 }
-                rs.queue
-                    .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
-                // Update seed texture for WebGL compatibility
-                self.update_seed_texture_data(&rs.queue, &self.seeds);
+                if !was_settled {
+                    rs.queue
+                        .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
+                    // Update seed texture for WebGL compatibility
+                    self.update_seed_texture_data(&rs.queue, &self.seeds);
+                }
             }
         }
 
@@ -325,7 +333,8 @@ impl App for ObamifyApp {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add(egui::Button::new("play transformation")).clicked() {
                                     self.gui.animate = true;
-                                    self.sim.prepare_play(&mut self.seeds, self.reverse);
+                                    self.sim
+                                        .prepare_play(&mut self.seeds, self.reverse, self.size.0);
                                 }
                                 if ui
                                     .add(egui::Checkbox::new(&mut self.reverse, "reverse"))
@@ -364,7 +373,7 @@ impl App for ObamifyApp {
                                     );
                                     self.reset_sim(device, &rs.queue);
                                     self.gui.animate = true;
-                                    for _ in 0..20 {
+                                    for _ in 0..4 {
                                         self.sim.update(&mut self.seeds, self.size.0);
                                     }
                                 }
@@ -706,29 +715,47 @@ impl App for ObamifyApp {
                                                     .text("proximity importance"),
                                                 );
 
-                                                let mut algorithm = match settings.algorithm {
-                                                    calculate::util::Algorithm::Optimal => {
-                                                        "optimal algorithm"
+                                                let algorithm_label = |alg: calculate::util::Algorithm| match alg {
+                                                    calculate::util::Algorithm::OptimalFast => {
+                                                        "optimal (GPU + CPU)"
                                                     }
                                                     calculate::util::Algorithm::Genetic => {
                                                         "fast algorithm"
                                                     }
+                                                    calculate::util::Algorithm::Optimal => {
+                                                        "optimal algorithm"
+                                                    }
                                                 };
 
                                                 egui::ComboBox::from_id_salt("algorithm_select")
-                                                    .selected_text(algorithm)
+                                                    .selected_text(algorithm_label(
+                                                        settings.algorithm,
+                                                    ))
                                                     .show_ui(ui, |ui| {
-                                                        if ui.button("optimal algorithm").clicked()
-                                                        {
-                                                            algorithm = "optimal algorithm";
-                                                            settings.algorithm =
-                                                                calculate::util::Algorithm::Optimal;
-                                                        }
-                                                        if ui.button("fast algorithm").clicked() {
-                                                            algorithm = "fast algorithm";
-                                                            settings.algorithm =
-                                                                calculate::util::Algorithm::Genetic;
-                                                        }
+                                                        ui.selectable_value(
+                                                            &mut settings.algorithm,
+                                                            calculate::util::Algorithm::OptimalFast,
+                                                            "optimal (GPU + CPU)",
+                                                        )
+                                                        .on_hover_text(
+                                                            "best quality using both GPU compute and all CPU cores",
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut settings.algorithm,
+                                                            calculate::util::Algorithm::Genetic,
+                                                            "fast algorithm",
+                                                        )
+                                                        .on_hover_text(
+                                                            "fast approximate swap heuristic (single-thread CPU)",
+                                                        );
+                                                        ui.selectable_value(
+                                                            &mut settings.algorithm,
+                                                            calculate::util::Algorithm::Optimal,
+                                                            "optimal algorithm",
+                                                        )
+                                                        .on_hover_text(
+                                                            "exact reference solver (very slow, single-thread CPU)",
+                                                        );
                                                     });
                                             },
                                         );
@@ -779,6 +806,8 @@ impl App for ObamifyApp {
 
                                         #[cfg(not(target_arch = "wasm32"))]
                                         {
+                                            let gpu_ctx =
+                                                Some((rs.device.clone(), rs.queue.clone()));
                                             std::thread::spawn({
                                                 let tx = self.progress_tx.clone();
                                                 let cancelled = self.gui.process_cancelled.clone();
@@ -788,6 +817,7 @@ impl App for ObamifyApp {
                                                         settings,
                                                         &mut tx.clone(),
                                                         cancelled,
+                                                        gpu_ctx,
                                                     );
                                                     if let Err(err) = result {
                                                         tx.send(ProgressMsg::Error(

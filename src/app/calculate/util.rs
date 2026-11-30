@@ -116,10 +116,11 @@ impl CropScale {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Algorithm {
     Optimal,
     Genetic,
+    OptimalFast,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -143,7 +144,7 @@ impl GenerationSettings {
         Self {
             name,
             proximity_importance: 13, // 20
-            algorithm: Algorithm::Genetic,
+            algorithm: Algorithm::OptimalFast,
             id,
             sidelen: 128,
             custom_target: None,

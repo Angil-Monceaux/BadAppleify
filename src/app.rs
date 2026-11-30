@@ -234,7 +234,7 @@ impl ObamifyApp {
         change_index: usize,
     ) {
         let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(self.size.0, source);
-        sim.prepare_play(&mut seeds, self.reverse);
+        sim.prepare_play(&mut seeds, self.reverse, self.size.0);
         self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
         self.gui.current_preset = change_index;
     }

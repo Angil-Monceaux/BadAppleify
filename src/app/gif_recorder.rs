@@ -6,12 +6,13 @@ use color_quant::NeuQuant;
 
 use crate::{ObamifyApp, app::SeedColor};
 
-pub const GIF_FRAMERATE: u32 = 8;
+pub const GIF_FRAMERATE: u32 = 15;
 pub const GIF_RESOLUTION: u32 = 400;
 pub const GIF_MAX_FRAMES: u32 = 140;
-pub const GIF_MIN_FRAMES: u32 = 100;
+pub const GIF_MIN_FRAMES: u32 = 40;
+pub const GIF_SETTLED_HOLD_FRAMES: u32 = 18;
 pub const GIF_MAX_SIZE: usize = 10 * 1024 * 1024; // 10 MB
-pub const GIF_SPEED: f32 = 1.5;
+pub const GIF_SPEED: f32 = 1.0;
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,7 @@ pub struct GifRecorder {
     pub encoder: Option<gif::Encoder<Vec<u8>>>,
     pub palette: Option<NeuQuant>,
     pub frame_count: u32,
+    pub settled_frames: u32,
     inflight: Option<InFlight>,
     should_stop: bool,
 }
@@ -57,6 +59,7 @@ impl GifRecorder {
             encoder: None,
             palette: None,
             frame_count: 0,
+            settled_frames: 0,
             inflight: None,
             should_stop: false,
         }
@@ -156,6 +159,8 @@ impl GifRecorder {
         encoder.set_repeat(gif::Repeat::Infinite)?;
         self.encoder = Some(encoder);
         self.frame_count = 0;
+        self.settled_frames = 0;
+        self.should_stop = false;
         self.status = GifStatus::Recording;
         Ok(())
     }
@@ -218,6 +223,8 @@ impl GifRecorder {
         self.encoder = None;
         self.palette = None;
         self.frame_count = 0;
+        self.settled_frames = 0;
+        self.should_stop = false;
         self.inflight = None;
         self.id += 1;
     }
@@ -225,7 +232,9 @@ impl GifRecorder {
     pub fn should_stop(&self) -> bool {
         if self.frame_count < GIF_MIN_FRAMES {
             false
-        } else if self.frame_count >= GIF_MAX_FRAMES {
+        } else if self.frame_count >= GIF_MAX_FRAMES
+            || self.settled_frames >= GIF_SETTLED_HOLD_FRAMES
+        {
             true
         } else {
             self.should_stop

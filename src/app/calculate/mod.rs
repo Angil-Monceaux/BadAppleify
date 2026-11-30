@@ -2,6 +2,7 @@
 use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod drawing_process;
+pub mod optimal_fast;
 pub mod util;
 
 #[cfg(target_arch = "wasm32")]
@@ -486,10 +487,14 @@ pub fn process<S: ProgressSink>(
     settings: GenerationSettings,
     tx: &mut S,
     cancel: Arc<AtomicBool>,
+    gpu_ctx: Option<(egui_wgpu::wgpu::Device, egui_wgpu::wgpu::Queue)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx, cancel),
         Algorithm::Genetic => process_genetic(unprocessed, settings, tx, cancel),
+        Algorithm::OptimalFast => {
+            optimal_fast::process_optimal_fast(unprocessed, settings, tx, cancel, gpu_ctx)
+        }
     }
 }
 
@@ -502,5 +507,6 @@ pub fn process<S: ProgressSink>(
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx),
         Algorithm::Genetic => process_genetic(unprocessed, settings, tx),
+        Algorithm::OptimalFast => optimal_fast::process_optimal_fast(unprocessed, settings, tx),
     }
 }

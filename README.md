@@ -11,7 +11,7 @@ revolutionary new technology that turns any image into obama
 |-----------------------|-------------------------------------------------------------------------------------------------|
 | resolution            | How many cells the images will be divided into. Higher resolution will capture more high frequency details. |
 | proximity importance  | How much the algorithm changes the original image to make it look like the target image. Increase this if you want a more subtle transformation. |
-| algorithm             | The algorithm used to calculate the assignment of each pixel. Optimal will find the mathematically optimal solution, but is extremely slow for high resolutions. |
+| algorithm             | The algorithm used to calculate the assignment of each pixel. `optimal (GPU + CPU)` finds the optimal solution as fast as possible using both GPU compute shaders and all CPU cores; `fast algorithm` is a single-threaded approximate swap heuristic; `optimal algorithm` is the slower single-threaded reference solver. |
 
 # Installations
 
