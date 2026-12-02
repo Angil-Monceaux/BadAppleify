@@ -420,6 +420,19 @@ pub fn find_installed_ffmpeg() -> Option<PathBuf> {
         return Some(path_bin);
     }
 
+    // Finder-launched macOS .app bundles do not inherit Homebrew/MacPorts PATH.
+    #[cfg(target_os = "macos")]
+    for candidate in [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/opt/local/bin/ffmpeg",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() && is_working_ffmpeg(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+
     None
 }
 
@@ -442,33 +455,25 @@ fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-fn download_ffmpeg() -> Result<PathBuf, String> {
-    let cache_dir = ffmpeg_cache_dir();
-    fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("failed to create ffmpeg cache dir: {e}"))?;
+#[derive(Clone, Copy)]
+enum FfmpegDownloadKind {
+    Archive(&'static str),
+    RawBinary,
+}
 
-    let (url, archive_name) = if cfg!(target_os = "windows") {
-        (
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-            "ffmpeg.zip",
-        )
-    } else if cfg!(target_os = "macos") {
-        ("https://evermeet.cx/ffmpeg/getrelease/zip", "ffmpeg.zip")
-    } else if cfg!(target_arch = "aarch64") {
-        (
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
-            "ffmpeg.tar.xz",
-        )
-    } else {
-        (
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
-            "ffmpeg.tar.xz",
-        )
-    };
-
+fn try_download_ffmpeg_source(
+    cache_dir: &Path,
+    url: &str,
+    kind: FfmpegDownloadKind,
+) -> Result<PathBuf, String> {
     let tmp_dir = cache_dir.join(format!("dl_{}", Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
-    let archive_path = tmp_dir.join(archive_name);
+
+    let exe_name = ffmpeg_exe_name();
+    let download_path = match kind {
+        FfmpegDownloadKind::Archive(archive_name) => tmp_dir.join(archive_name),
+        FfmpegDownloadKind::RawBinary => tmp_dir.join(exe_name),
+    };
 
     let curl_bin = if cfg!(target_os = "windows") {
         "curl.exe"
@@ -478,14 +483,17 @@ fn download_ffmpeg() -> Result<PathBuf, String> {
     let mut dl_cmd = Command::new(curl_bin);
     configure_cmd(&mut dl_cmd);
     let dl_out = dl_cmd
-        .args(["-fL", "--retry", "3", "--connect-timeout", "20", "-o"])
-        .arg(&archive_path)
+        .args(["-fsSL", "--retry", "3", "--connect-timeout", "20", "-o"])
+        .arg(&download_path)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("failed to run {curl_bin} to download ffmpeg: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            format!("failed to run {curl_bin} to download ffmpeg: {e}")
+        })?;
 
     if !dl_out.status.success() {
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -496,41 +504,51 @@ fn download_ffmpeg() -> Result<PathBuf, String> {
         ));
     }
 
-    let extract_dir = tmp_dir.join("extracted");
-    fs::create_dir_all(&extract_dir).map_err(|e| format!("failed to create extract dir: {e}"))?;
+    let found = match kind {
+        FfmpegDownloadKind::RawBinary => download_path,
+        FfmpegDownloadKind::Archive(_) => {
+            let extract_dir = tmp_dir.join("extracted");
+            fs::create_dir_all(&extract_dir).map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                format!("failed to create extract dir: {e}")
+            })?;
 
-    let tar_bin = if cfg!(target_os = "windows") {
-        "tar.exe"
-    } else {
-        "tar"
+            let tar_bin = if cfg!(target_os = "windows") {
+                "tar.exe"
+            } else {
+                "tar"
+            };
+            let mut extract_cmd = Command::new(tar_bin);
+            configure_cmd(&mut extract_cmd);
+            let extract_out = extract_cmd
+                .arg("-xf")
+                .arg(&download_path)
+                .arg("-C")
+                .arg(&extract_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    format!("failed to run {tar_bin} to unpack ffmpeg: {e}")
+                })?;
+
+            if !extract_out.status.success() {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                let stderr = String::from_utf8_lossy(&extract_out.stderr);
+                return Err(format!(
+                    "failed to unpack ffmpeg archive: {}",
+                    stderr.trim()
+                ));
+            }
+
+            find_file_recursive(&extract_dir, exe_name).ok_or_else(|| {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                format!("downloaded archive did not contain {exe_name}")
+            })?
+        }
     };
-    let mut extract_cmd = Command::new(tar_bin);
-    configure_cmd(&mut extract_cmd);
-    let extract_out = extract_cmd
-        .arg("-xf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&extract_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to run {tar_bin} to unpack ffmpeg: {e}"))?;
-
-    if !extract_out.status.success() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let stderr = String::from_utf8_lossy(&extract_out.stderr);
-        return Err(format!(
-            "failed to unpack ffmpeg archive: {}",
-            stderr.trim()
-        ));
-    }
-
-    let exe_name = ffmpeg_exe_name();
-    let found = find_file_recursive(&extract_dir, exe_name).ok_or_else(|| {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        format!("downloaded archive did not contain {exe_name}")
-    })?;
 
     let final_path = cache_dir.join(exe_name);
     fs::copy(&found, &final_path).map_err(|e| {
@@ -553,8 +571,63 @@ fn download_ffmpeg() -> Result<PathBuf, String> {
     if is_working_ffmpeg(&final_path) {
         Ok(final_path)
     } else {
+        let _ = fs::remove_file(&final_path);
         Err("downloaded ffmpeg binary failed to execute".to_owned())
     }
+}
+
+fn download_ffmpeg() -> Result<PathBuf, String> {
+    let cache_dir = ffmpeg_cache_dir();
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create ffmpeg cache dir: {e}"))?;
+
+    let sources: &[(&str, FfmpegDownloadKind)] = if cfg!(target_os = "windows") {
+        &[(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            FfmpegDownloadKind::Archive("ffmpeg.zip"),
+        )]
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        &[
+            (
+                "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-arm64",
+                FfmpegDownloadKind::RawBinary,
+            ),
+            (
+                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/snapshot/ffmpeg.zip",
+                FfmpegDownloadKind::Archive("ffmpeg.zip"),
+            ),
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[
+            (
+                "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-darwin-x64",
+                FfmpegDownloadKind::RawBinary,
+            ),
+            (
+                "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip",
+                FfmpegDownloadKind::Archive("ffmpeg.zip"),
+            ),
+        ]
+    } else if cfg!(target_arch = "aarch64") {
+        &[(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+            FfmpegDownloadKind::Archive("ffmpeg.tar.xz"),
+        )]
+    } else {
+        &[(
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+            FfmpegDownloadKind::Archive("ffmpeg.tar.xz"),
+        )]
+    };
+
+    let mut last_err = String::from("no ffmpeg download sources configured");
+    for &(url, kind) in sources {
+        match try_download_ffmpeg_source(&cache_dir, url, kind) {
+            Ok(path) => return Ok(path),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 pub fn ensure_ffmpeg(status_cb: &mut impl FnMut(&str)) -> Result<PathBuf, String> {
