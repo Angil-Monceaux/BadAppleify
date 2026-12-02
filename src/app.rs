@@ -18,14 +18,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicU32;
-
 use bytemuck::{Pod, Zeroable};
 use eframe::CreationContext;
 use egui_wgpu::{self, wgpu};
-#[cfg(not(target_arch = "wasm32"))]
-use uuid::Uuid;
 use wgpu::util::DeviceExt;
 
 //const INVALID_ID: u32 = 0xFFFF_FFFF;
@@ -68,13 +63,13 @@ const DEFAULT_RESOLUTION: u32 = 1024;
 pub enum GuiMode {
     Transform,
     #[cfg(not(target_arch = "wasm32"))]
-    Draw,
-    #[cfg(not(target_arch = "wasm32"))]
     Video,
 }
 
+#[cfg(target_arch = "wasm32")]
+use crate::app::calculate::util::GenerationSettings;
+use crate::app::preset::Preset;
 use crate::app::{calculate::ProgressMsg, morph_sim::Sim, preset::UnprocessedPreset};
-use crate::app::{calculate::util::GenerationSettings, preset::Preset};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::closure::Closure;
@@ -106,9 +101,6 @@ pub struct ObamifyApp {
     // Seeds CPU copy
     seeds: Vec<SeedPos>,
     colors: Arc<RwLock<Vec<SeedColor>>>,
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pixeldata: Arc<RwLock<Vec<calculate::drawing_process::PixelData>>>,
 
     // EGUI texture id for presenting the shaded RGBA texture
     egui_tex_id: Option<egui::TextureId>,
@@ -158,14 +150,10 @@ pub struct ObamifyApp {
     jfa_bg_b_to_a: wgpu::BindGroup,
     shade_bg: wgpu::BindGroup,
     preview_image: Option<image::ImageBuffer<image::Rgb<u8>, Vec<u8>>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    stroke_count: u32,
 
     frame_count: u32,
 
     gui: gui::GuiState,
-    #[cfg(not(target_arch = "wasm32"))]
-    current_drawing_id: Arc<AtomicU32>,
     current_filter_mode: wgpu::FilterMode,
 
     reverse: bool,
@@ -223,11 +211,6 @@ impl ObamifyApp {
         self.color_lookup_tex_view = color_lookup_tex_view;
 
         *self.colors.write().unwrap() = colors;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            *self.pixeldata.write().unwrap() =
-                calculate::drawing_process::PixelData::init_canvas(self.frame_count);
-        }
 
         self.rebuild_bind_groups(device);
     }
@@ -243,17 +226,6 @@ impl ObamifyApp {
         sim.prepare_play(&mut seeds, self.reverse, self.size.0);
         self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
         self.gui.current_preset = change_index;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn canvas_sim(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        source: &UnprocessedPreset,
-    ) {
-        let (seed_count, seeds, colors, sim) = morph_sim::init_canvas(self.size.0, source.clone());
-        self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
     }
 
     pub fn new(cc: &CreationContext<'_>) -> Self {
@@ -760,10 +732,6 @@ impl ObamifyApp {
 
             seeds,
             colors: Arc::new(RwLock::new(colors)),
-            #[cfg(not(target_arch = "wasm32"))]
-            pixeldata: Arc::new(RwLock::new(
-                calculate::drawing_process::PixelData::init_canvas(0),
-            )),
             egui_tex_id: None,
             seed_buf,
             color_buf,
@@ -802,12 +770,8 @@ impl ObamifyApp {
             progress_rx,
             gif_recorder: gif_recorder::GifRecorder::new(),
             preview_image: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            stroke_count: 0,
             gui: gui::GuiState::default(presets, random_preset, has_obamified_once),
             frame_count: 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            current_drawing_id: Arc::new(AtomicU32::new(0)),
             #[cfg(target_arch = "wasm32")]
             worker: None,
             #[cfg(target_arch = "wasm32")]
@@ -1565,222 +1529,6 @@ impl ObamifyApp {
             self.gui.presets[self.gui.current_preset].clone(),
             self.gui.current_preset,
         );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn draw(
-        &mut self,
-        last_mouse_pos: Option<(f32, f32)>,
-        mousepos: (f32, f32),
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) {
-        let stroke_id = if last_mouse_pos.is_some() {
-            self.stroke_count
-        } else {
-            self.stroke_count += 1;
-            self.stroke_count
-        };
-        for (i, seedpos) in self.seeds.iter().enumerate() {
-            let sx = seedpos.xy[0];
-            let sy = seedpos.xy[1];
-
-            let last_mouse_pos = if let Some(a) = last_mouse_pos {
-                a
-            } else {
-                mousepos
-            };
-
-            let dist = point_to_line_dist(
-                sx,
-                sy,
-                last_mouse_pos.0,
-                last_mouse_pos.1,
-                mousepos.0,
-                mousepos.1,
-            );
-            let thickness = if self.gui.drawing_color == [0.0, 0.0, 0.0, DRAWING_ALPHA] {
-                30.0
-            } else {
-                50.0
-            };
-            let transition = 10.0;
-            if dist < thickness + transition {
-                let color = self.gui.drawing_color;
-                let alpha =
-                    ((thickness + transition - dist) / transition).clamp(0.0, 1.0) * color[3];
-                let blend = |c1: f32, c2: f32, a: f32| (1.0 - a) * c1 + a * c2;
-                let mut colors = self.colors.write().unwrap();
-                (*colors)[i].rgba[0] = blend((*colors)[i].rgba[0], color[0], alpha);
-                (*colors)[i].rgba[1] = blend((*colors)[i].rgba[1], color[1], alpha);
-                (*colors)[i].rgba[2] = blend((*colors)[i].rgba[2], color[2], alpha);
-
-                self.sim.cells[i].set_age(0);
-                self.sim.cells[i].set_dst_force(0.05 + (stroke_id as f32 * 0.004).sqrt());
-                self.sim.cells[i].set_stroke_id(stroke_id);
-                self.pixeldata.write().unwrap()[i] = calculate::drawing_process::PixelData {
-                    stroke_id,
-                    last_edited: self.frame_count,
-                };
-
-                //self.colors[i].rgba = [0.0, 0.0, 0.0, 1.0];
-            }
-        }
-
-        // Update the color lookup texture with modified colors
-        const TEX_WIDTH: u32 = 1024;
-        let tex_height = self.seed_count.div_ceil(TEX_WIDTH);
-
-        let colors = self.colors.read().unwrap();
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 4) as usize];
-        for (i, color) in colors.iter().enumerate() {
-            data[i * 4] = color.rgba[0];
-            data[i * 4 + 1] = color.rgba[1];
-            data[i * 4 + 2] = color.rgba[2];
-            data[i * 4 + 3] = color.rgba[3];
-        }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_lookup_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 16), // 4 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        // Keep the buffer for backward compatibility if needed elsewhere
-        self.color_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("colors"),
-            contents: bytemuck::cast_slice(&*colors),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn handle_drawing(
-        &mut self,
-        ctx: &egui::Context,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        ui: &mut egui::Ui,
-        aspect: f32,
-    ) {
-        // get mouse position over image
-        if let Some(pos) = ui.ctx().pointer_interact_pos() {
-            let rect = ui.min_rect();
-
-            if rect.contains(pos) {
-                let min_y = rect.min.y;
-                let min_x = rect.min.x - (rect.height() * aspect - rect.width()) / 2.0;
-
-                let uv = (pos - egui::pos2(min_x, min_y)) / rect.height();
-                let img_x = uv.x * self.size.0 as f32;
-                let img_y = uv.y * self.size.1 as f32;
-
-                if img_x > 0.0
-                    && img_y > 0.0
-                    && img_x < self.size.0 as f32
-                    && img_y < self.size.1 as f32
-                    && ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary))
-                {
-                    self.draw(self.gui.last_mouse_pos, (img_x, img_y), device, queue);
-                    self.gui.last_mouse_pos = Some((img_x, img_y));
-                } else {
-                    self.gui.last_mouse_pos = None;
-                }
-            } else {
-                self.gui.last_mouse_pos = None;
-            }
-        } else {
-            self.gui.last_mouse_pos = None;
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn init_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let blank = image::load_from_memory(include_bytes!("./app/calculate/blank.png"))
-            .unwrap()
-            .to_rgba8();
-
-        let settings = GenerationSettings::default(Uuid::new_v4(), "canvas".to_string());
-        let source = UnprocessedPreset {
-            name: "canvas".to_string(),
-            width: blank.width(),
-            height: blank.height(),
-            source_img: blank.into_raw(),
-        };
-        self.canvas_sim(device, queue, &source);
-        self.gui.animate = true;
-
-        self.current_drawing_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-        std::thread::spawn({
-            let tx = self.progress_tx.clone();
-            let colors = Arc::clone(&self.colors);
-            let pixel_data = Arc::clone(&self.pixeldata);
-            let frame_count = self.frame_count;
-            let current_id = self.current_drawing_id.clone();
-            let my_id = current_id.load(std::sync::atomic::Ordering::SeqCst);
-            let source = source.clone();
-            move || {
-                let result = calculate::drawing_process::drawing_process_genetic(
-                    source,
-                    settings,
-                    tx.clone(),
-                    colors,
-                    pixel_data,
-                    frame_count,
-                    my_id,
-                    current_id,
-                );
-                match result {
-                    Ok(()) => {}
-                    Err(err) => {
-                        tx.send(ProgressMsg::Error(err.to_string())).ok();
-                    }
-                }
-            }
-        });
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const DRAWING_ALPHA: f32 = 0.5;
-#[cfg(not(target_arch = "wasm32"))]
-fn point_to_line_dist(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    if dx == 0.0 && dy == 0.0 {
-        // It's a point not a line segment.
-        (px - x0).hypot(py - y0)
-    } else {
-        // Calculate the t that minimizes the distance.
-        let t = ((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy);
-        if t < 0.0 {
-            // Beyond the 'x0,y0' end of the segment
-            (px - x0).hypot(py - y0)
-        } else if t > 1.0 {
-            // Beyond the 'x1,y1' end of the segment
-            (px - x1).hypot(py - y1)
-        } else {
-            // Projection falls on the segment
-            let proj_x = x0 + t * dx;
-            let proj_y = y0 + t * dy;
-            (px - proj_x).hypot(py - proj_y)
-        }
     }
 }
 

@@ -88,39 +88,47 @@ impl CropScale {
     }
 
     pub fn apply(&self, img: &SourceImg, sidelen: u32) -> SourceImg {
+        self.apply_rect(img, sidelen, sidelen)
+    }
+
+    pub fn apply_rect(&self, img: &SourceImg, target_w: u32, target_h: u32) -> SourceImg {
         let (w, h) = img.dimensions();
+        let target_w = target_w.max(1);
+        let target_h = target_h.max(1);
 
         let s = self.scale.max(1.0);
+        let target_aspect = target_w as f32 / target_h as f32;
+        let src_aspect = w as f32 / h as f32;
 
-        let base_side = w.min(h) as f32;
-        let mut crop_side = (base_side / s).floor().max(1.0);
+        let (base_w, base_h) = if src_aspect > target_aspect {
+            let bh = h as f32;
+            (bh * target_aspect, bh)
+        } else {
+            let bw = w as f32;
+            (bw, bw / target_aspect)
+        };
 
-        crop_side = crop_side.min(w as f32).min(h as f32);
+        let crop_w = (base_w / s).floor().clamp(1.0, w as f32);
+        let crop_h = (base_h / s).floor().clamp(1.0, h as f32);
 
-        let max_x_off = (w as f32 - crop_side).max(0.0);
-        let max_y_off = (h as f32 - crop_side).max(0.0);
+        let max_x_off = (w as f32 - crop_w).max(0.0);
+        let max_y_off = (h as f32 - crop_h).max(0.0);
 
         let xn = (self.x.clamp(-1.0, 1.0) + 1.0) * 0.5;
         let yn = (self.y.clamp(-1.0, 1.0) + 1.0) * 0.5;
 
         let x0 = (xn * max_x_off).floor() as u32;
         let y0 = (yn * max_y_off).floor() as u32;
-        let cs = crop_side as u32;
-        let cropped = imageops::crop_imm(img, x0, y0, cs, cs).to_image();
+        let cw = crop_w as u32;
+        let ch = crop_h as u32;
+        let cropped = imageops::crop_imm(img, x0, y0, cw, ch).to_image();
 
-        if cs == sidelen {
+        if cw == target_w && ch == target_h {
             cropped
         } else {
-            imageops::resize(&cropped, sidelen, sidelen, imageops::FilterType::Lanczos3)
+            imageops::resize(&cropped, target_w, target_h, imageops::FilterType::Lanczos3)
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Algorithm {
-    Optimal,
-    Genetic,
-    OptimalFast,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -129,7 +137,6 @@ pub struct GenerationSettings {
     pub name: String,
 
     pub proximity_importance: i64,
-    pub algorithm: Algorithm,
 
     pub sidelen: u32,
     custom_target: Option<(u32, u32, Vec<u8>)>,
@@ -144,7 +151,6 @@ impl GenerationSettings {
         Self {
             name,
             proximity_importance: 13, // 20
-            algorithm: Algorithm::OptimalFast,
             id,
             sidelen: 128,
             custom_target: None,

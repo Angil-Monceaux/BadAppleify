@@ -12,12 +12,12 @@
 //   cost(row, j) + price[j] >= B_i (exact 64-bit integer arithmetic, zero float error).
 
 struct AuctionParams {
-    sidelen: u32,
+    grid_w: u32,
     n_pixels: u32,
     spatial_weight: u32,
     batch_len: u32,
     dispatch_x: u32,
-    _pad0: u32,
+    grid_h: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -161,20 +161,22 @@ fn main(
     let tg = i32((tgt.rgbw >> 8u) & 0xFFu);
     let tb = i32((tgt.rgbw >> 16u) & 0xFFu);
     let tw = tgt.rgbw >> 24u;
-    let sidelen = params.sidelen;
+    let grid_w = params.grid_w;
+    let grid_h = params.grid_h;
+    let max_dim = max(grid_w, grid_h);
     let n_pixels = params.n_pixels;
     let sw = params.spatial_weight;
 
-    // Phase A: When spatial_weight > 0 and sidelen >= 16, all 256 threads sample one pixel
+    // Phase A: When spatial_weight > 0 and grid >= 16x16, all 256 threads sample one pixel
     // each of the 16x16 local window around (tx, ty). Reduce into 16 disjoint groups of 16
     // (taking group min), then take the MAX across those 16 guaranteed-distinct winners!
     // Since 16 >= 13, that max is a tight, 100% exact upper bound on the global 13th-best.
-    if (sw > 0u && sidelen >= 16u) {
-        let win_x0 = u32(clamp(tx - 8, 0, i32(sidelen) - 16));
-        let win_y0 = u32(clamp(ty - 8, 0, i32(sidelen) - 16));
+    if (sw > 0u && grid_w >= 16u && grid_h >= 16u) {
+        let win_x0 = u32(clamp(tx - 8, 0, i32(grid_w) - 16));
+        let win_y0 = u32(clamp(ty - 8, 0, i32(grid_h) - 16));
         let lx = win_x0 + (tid & 15u);
         let ly = win_y0 + (tid >> 4u);
-        let sample_val = eval_effective_cost(tx, ty, tr, tg, tb, tw, ly * sidelen + lx, sw);
+        let sample_val = eval_effective_cost(tx, ty, tr, tg, tb, tw, ly * grid_w + lx, sw);
         red_lo[tid] = sample_val.x;
         red_hi[tid] = sample_val.y;
         workgroupBarrier();
@@ -216,15 +218,15 @@ fn main(
             sh_prune_lo = v_bound.x;
             sh_prune_hi = v_bound.y;
 
-            let max_possible_d2 = 2u * sidelen * sidelen;
+            let max_possible_d2 = grid_w * grid_w + grid_h * grid_h;
             var max_d2 = max_possible_d2;
-            var r_max = sidelen;
+            var r_max = max_dim;
             let v_f = f32(v_bound.y) * 4294967296.0 + f32(v_bound.x);
             let sp_w_bound = sqrt(v_f) * 1.0002 + 4.0;
             let d2_bound_f = sp_w_bound / f32(sw);
             if (d2_bound_f < f32(max_possible_d2)) {
                 max_d2 = u32(ceil(d2_bound_f)) + 1u;
-                r_max = min(sidelen, u32(ceil(sqrt(f32(max_d2)))) + 1u);
+                r_max = min(max_dim, u32(ceil(sqrt(f32(max_d2)))) + 1u);
             }
             sh_max_d2 = max_d2;
             sh_r_max = r_max;
@@ -232,8 +234,8 @@ fn main(
         workgroupBarrier();
     } else {
         if (tid == 0u) {
-            sh_max_d2 = 2u * sidelen * sidelen;
-            sh_r_max = sidelen;
+            sh_max_d2 = grid_w * grid_w + grid_h * grid_h;
+            sh_r_max = max_dim;
             sh_prune_lo = INF_U32;
             sh_prune_hi = INF_U32;
         }
@@ -285,9 +287,9 @@ fn main(
         }
     } else {
         let x_min = u32(max(0, tx - i32(r_max)));
-        let x_max = min(sidelen - 1u, tx_u + r_max);
+        let x_max = min(grid_w - 1u, tx_u + r_max);
         let y_min = u32(max(0, ty - i32(r_max)));
-        let y_max = min(sidelen - 1u, ty_u + r_max);
+        let y_max = min(grid_h - 1u, ty_u + r_max);
         let rect_w = x_max - x_min + 1u;
         let rect_h = y_max - y_min + 1u;
         let total = rect_w * rect_h;
@@ -303,7 +305,7 @@ fn main(
                 let dy = ty - i32(sy);
                 let d2 = u32(dx * dx + dy * dy);
                 if (d2 <= max_d2) {
-                    let col = sy * sidelen + sx;
+                    let col = sy * grid_w + sx;
                     let p = prices[col];
                     if (p.hi < b1_hi || (p.hi == b1_hi && p.lo < b1_lo)) {
                         let sp_term = sqr_u32_to_u64(d2 * sw);

@@ -8,11 +8,17 @@ use std::sync::{
 use egui::{Color32, TextureHandle};
 use egui_wgpu::wgpu;
 
+use crate::app::calculate::optimal_fast::VideoSolverMode;
 use crate::app::calculate::util::{CropScale, SourceImg};
 use crate::app::video::{
     self, GeneratedVideo, VideoFraming, VideoInfo, VideoJobConfig, VideoProgressMsg, VideoQuality,
     parse_frame_range,
 };
+
+pub(crate) enum VideoTopBarAction {
+    None,
+    OpenImageMode,
+}
 
 pub(crate) struct VideoModeState {
     initialized: bool,
@@ -35,6 +41,7 @@ pub(crate) struct VideoModeState {
     sidelen: u32,
     output_size: u32,
     framing: VideoFraming,
+    solver_mode: VideoSolverMode,
     frame_range_text: String,
     proximity_importance: i64,
     chain_frames: bool,
@@ -62,6 +69,7 @@ pub(crate) struct VideoModeState {
     playback_accum_secs: f32,
     last_uploaded_frame: Option<usize>,
     display_tex: Option<TextureHandle>,
+    display_dims: (u32, u32),
     saved_mp4_path: Option<PathBuf>,
 }
 
@@ -82,10 +90,11 @@ impl Default for VideoModeState {
             quality: VideoQuality::High,
             sidelen: 128,
             output_size: 512,
-            framing: VideoFraming::Fit,
-            frame_range_text: "1-120".to_owned(),
+            framing: VideoFraming::NativeAspect,
+            solver_mode: VideoSolverMode::FastVideo,
+            frame_range_text: "45-165".to_owned(),
             proximity_importance: 2,
-            chain_frames: true,
+            chain_frames: false,
             include_audio: true,
             tx,
             rx,
@@ -106,6 +115,7 @@ impl Default for VideoModeState {
             playback_accum_secs: 0.0,
             last_uploaded_frame: None,
             display_tex: None,
+            display_dims: (128, 128),
             saved_mp4_path: None,
         }
     }
@@ -147,15 +157,18 @@ impl VideoModeState {
         video::spawn_probe_video(path, self.tx.clone());
     }
 
-    fn upload_display_frame(&mut self, ctx: &egui::Context, sidelen: u32, rgb: &[u8]) {
-        let size = [sidelen as usize, sidelen as usize];
+    fn upload_display_frame(&mut self, ctx: &egui::Context, width: u32, height: u32, rgb: &[u8]) {
+        let size = [width as usize, height as usize];
         let image = egui::ColorImage::from_rgb(size, rgb);
-        if let Some(tex) = self.display_tex.as_mut() {
-            tex.set(image, egui::TextureOptions::NEAREST);
-        } else {
-            let tex = ctx.load_texture("video_display_frame", image, egui::TextureOptions::NEAREST);
-            self.display_tex = Some(tex);
+        if self.display_dims == (width, height) {
+            if let Some(tex) = self.display_tex.as_mut() {
+                tex.set(image, egui::TextureOptions::NEAREST);
+                return;
+            }
         }
+        let tex = ctx.load_texture("video_display_frame", image, egui::TextureOptions::NEAREST);
+        self.display_tex = Some(tex);
+        self.display_dims = (width, height);
     }
 
     fn ensure_source_thumb(&mut self, ctx: &egui::Context) -> TextureHandle {
@@ -195,7 +208,8 @@ impl VideoModeState {
                     frame_index,
                     total_expected,
                     source_frame_number,
-                    preview_sidelen,
+                    preview_width,
+                    preview_height,
                     preview_rgb,
                     using_gpu,
                     avg_ms_per_frame,
@@ -205,7 +219,7 @@ impl VideoModeState {
                     self.last_source_frame = source_frame_number;
                     self.using_gpu = using_gpu;
                     self.avg_ms_per_frame = avg_ms_per_frame;
-                    self.upload_display_frame(ctx, preview_sidelen, &preview_rgb);
+                    self.upload_display_frame(ctx, preview_width, preview_height, &preview_rgb);
                 }
                 VideoProgressMsg::Done(video_out) => {
                     if let Some(old) = self.generated.take() {
@@ -215,8 +229,8 @@ impl VideoModeState {
                     self.status_text = format!(
                         "done! {} frames ({}x{} mp4) in {:.1}s ({})",
                         video_out.frames.len(),
-                        video_out.output_size,
-                        video_out.output_size,
+                        video_out.output_width,
+                        video_out.output_height,
                         video_out.total_elapsed_secs,
                         if video_out.used_gpu {
                             "GPU + CPU"
@@ -282,9 +296,10 @@ impl VideoModeState {
 
         self.current_frame = self.current_frame.min(frame_count - 1);
         if self.last_uploaded_frame != Some(self.current_frame) {
-            let sidelen = video_out.preview_sidelen;
+            let w = video_out.preview_width;
+            let h = video_out.preview_height;
             let rgb = video_out.frames[self.current_frame].clone();
-            self.upload_display_frame(ctx, sidelen, &rgb);
+            self.upload_display_frame(ctx, w, h, &rgb);
             self.last_uploaded_frame = Some(self.current_frame);
         }
     }
@@ -345,6 +360,7 @@ impl VideoModeState {
             sidelen: self.sidelen,
             output_size: self.output_size,
             proximity_importance: self.proximity_importance,
+            solver_mode: self.solver_mode,
             chain_frames: self.chain_frames,
             framing: self.framing,
             frame_range,
@@ -354,18 +370,11 @@ impl VideoModeState {
         video::spawn_video_generation(config, self.tx.clone(), self.cancel_flag.clone(), gpu_ctx);
     }
 
-    /// Renders top toolbar controls for Video mode. Returns `true` if user wants to go back to Transform mode.
-    pub fn show_top_bar(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut go_home = false;
+    /// Renders top toolbar controls for Video mode (the main mode).
+    pub fn show_top_bar(&mut self, ui: &mut egui::Ui) -> VideoTopBarAction {
+        let mut action = VideoTopBarAction::None;
 
-        if ui
-            .add(egui::Button::new(egui::RichText::new("🏠")))
-            .on_hover_text("transform mode")
-            .clicked()
-        {
-            go_home = true;
-        }
-
+        ui.label(egui::RichText::new("🎬 obamify video").strong());
         ui.separator();
 
         let controls_label = if self.show_controls {
@@ -376,9 +385,6 @@ impl VideoModeState {
         if ui.button(controls_label).clicked() {
             self.show_controls = !self.show_controls;
         }
-
-        ui.separator();
-        ui.label(egui::RichText::new("video mode · optimal (GPU + CPU)").strong());
 
         if !self.is_generating && self.generated.is_some() {
             ui.separator();
@@ -400,7 +406,16 @@ impl VideoModeState {
             }
         }
 
-        go_home
+        ui.separator();
+        if ui
+            .small_button("🖼 image mode")
+            .on_hover_text("switch to single-image transform mode")
+            .clicked()
+        {
+            action = VideoTopBarAction::OpenImageMode;
+        }
+
+        action
     }
 
     /// Renders the left controls panel, bottom playback bar, and central video canvas.
@@ -432,6 +447,7 @@ impl VideoModeState {
         }
 
         let display_tex = self.display_tex.clone();
+        let (disp_w, disp_h) = self.display_dims;
         egui::CentralPanel::default()
             .frame(egui::Frame::new())
             .show(ctx, |ui| {
@@ -440,8 +456,12 @@ impl VideoModeState {
                     |ui| {
                         if let Some(tex) = &display_tex {
                             let full = ui.available_size();
-                            let side = full.x.min(full.y).max(64.0);
-                            let desired = egui::vec2(side, side);
+                            let aspect = disp_w.max(1) as f32 / disp_h.max(1) as f32;
+                            let desired = if full.x / full.y.max(1.0) > aspect {
+                                egui::vec2((full.y * aspect).max(64.0), full.y.max(64.0))
+                            } else {
+                                egui::vec2(full.x.max(64.0), (full.x / aspect).max(64.0))
+                            };
                             ui.add(
                                 egui::Image::new((tex.id(), desired)).maintain_aspect_ratio(true),
                             );
@@ -618,7 +638,7 @@ impl VideoModeState {
                     .hint_text("e.g. 3-88, 1-120, or all"),
             );
             ui.horizontal_wrapped(|ui| {
-                for preset in ["1-60", "3-88", "1-120", "all"] {
+                for preset in ["45-165", "3-88", "1-120", "all"] {
                     if ui.small_button(preset).clicked() {
                         self.frame_range_text = preset.to_owned();
                     }
@@ -655,7 +675,37 @@ impl VideoModeState {
 
         // === 4. Quality & solver ===
         ui.label(egui::RichText::new("4. quality & settings").strong());
+        let (vid_w, vid_h) = self
+            .video_info
+            .as_ref()
+            .map_or((0, 0), |i| (i.width, i.height));
+        let (eff_grid_w, eff_grid_h) = self.framing.grid_dims(self.sidelen, vid_w, vid_h);
+        let (eff_out_w, eff_out_h) =
+            self.framing
+                .output_dims(self.output_size, eff_grid_w, eff_grid_h);
+
         ui.add_enabled_ui(controls_enabled, |ui| {
+            egui::ComboBox::from_id_salt("video_solver_mode")
+                .selected_text(self.solver_mode.label())
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.solver_mode,
+                        VideoSolverMode::FastVideo,
+                        VideoSolverMode::FastVideo.label(),
+                    )
+                    .on_hover_text(
+                        "5-15x faster on video: warm-starts prices across frames and stops at visually-exact precision",
+                    );
+                    ui.selectable_value(
+                        &mut self.solver_mode,
+                        VideoSolverMode::ExactOptimal,
+                        VideoSolverMode::ExactOptimal.label(),
+                    )
+                    .on_hover_text(
+                        "full exact eps=1 optimal solver per frame (slower on flat black/white frames)",
+                    );
+                });
+
             egui::ComboBox::from_id_salt("video_quality_preset")
                 .selected_text(self.quality.label())
                 .show_ui(ui, |ui| {
@@ -684,19 +734,32 @@ impl VideoModeState {
             {
                 self.quality = VideoQuality::from_sidelen(self.sidelen);
             }
+            ui.small(format!(
+                "grid: {}x{} ({} px) · mp4: {}x{}",
+                eff_grid_w,
+                eff_grid_h,
+                eff_grid_w * eff_grid_h,
+                eff_out_w,
+                eff_out_h
+            ));
 
             egui::ComboBox::from_id_salt("video_output_size")
-                .selected_text(format!("mp4 size: {}x{}", self.output_size, self.output_size))
+                .selected_text(format!("mp4 max side: {}px", self.output_size))
                 .show_ui(ui, |ui| {
                     for sz in [512u32, 768, 1024] {
-                        ui.selectable_value(&mut self.output_size, sz, format!("{sz}x{sz}"));
+                        ui.selectable_value(&mut self.output_size, sz, format!("{sz}px"));
                     }
                 });
 
             egui::ComboBox::from_id_salt("video_framing_select")
                 .selected_text(self.framing.label())
                 .show_ui(ui, |ui| {
-                    for mode in [VideoFraming::Fit, VideoFraming::Crop, VideoFraming::Stretch] {
+                    for mode in [
+                        VideoFraming::NativeAspect,
+                        VideoFraming::Fit,
+                        VideoFraming::Crop,
+                        VideoFraming::Stretch,
+                    ] {
                         ui.selectable_value(&mut self.framing, mode, mode.label());
                     }
                 });
@@ -714,7 +777,6 @@ impl VideoModeState {
                     "rearranges each frame from the previous frame's pixel layout (still exact pixels of the input image)",
                 );
             ui.checkbox(&mut self.include_audio, "include original audio");
-            ui.small("solver: optimal (GPU + CPU)");
         });
 
         ui.separator();

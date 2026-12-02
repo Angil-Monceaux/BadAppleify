@@ -58,7 +58,8 @@ const EPS_DIVISOR: u64 = 5;
 
 /// Structure-of-Arrays problem representation for fast vectorized CPU access.
 struct ProblemData {
-    sidelen: usize,
+    width: usize,
+    height: usize,
     n: usize,
     spatial_weight: u64,
     src_x: Vec<i32>,
@@ -79,11 +80,13 @@ impl ProblemData {
         source_pixels: &[(u8, u8, u8)],
         target_pixels: &[(u8, u8, u8)],
         weights: &[i64],
-        sidelen: u32,
+        width: u32,
+        height: u32,
         proximity_importance: i64,
     ) -> Self {
-        let s = sidelen as usize;
-        let n = s * s;
+        let w = width as usize;
+        let h = height as usize;
+        let n = w * h;
         debug_assert_eq!(source_pixels.len(), n);
         debug_assert_eq!(target_pixels.len(), n);
         debug_assert_eq!(weights.len(), n);
@@ -102,8 +105,8 @@ impl ProblemData {
         let mut tgt_w = Vec::with_capacity(n);
 
         for idx in 0..n {
-            let x = (idx % s) as i32;
-            let y = (idx / s) as i32;
+            let x = (idx % w) as i32;
+            let y = (idx / w) as i32;
             let (sr, sg, sb) = source_pixels[idx];
             let (tr, tg, tb) = target_pixels[idx];
 
@@ -122,7 +125,8 @@ impl ProblemData {
         }
 
         Self {
-            sidelen: s,
+            width: w,
+            height: h,
             n,
             spatial_weight: proximity_importance.max(0) as u64,
             src_x,
@@ -168,7 +172,8 @@ impl ProblemData {
         let tb = self.tgt_b[row];
         let tw = self.tgt_w[row];
         let sw = self.spatial_weight;
-        let s = self.sidelen;
+        let w = self.width;
+        let h = self.height;
 
         let src_r = &self.src_r;
         let src_g = &self.src_g;
@@ -225,11 +230,12 @@ impl ProblemData {
                 }
             }
         } else {
-            let s_i = s as i32;
+            let w_i = w as i32;
+            let h_i = h as i32;
 
             // Ring r = 0: center pixel (tx, ty)
             let mut worst = {
-                let col = (ty as usize) * s + (tx as usize);
+                let col = (ty as usize) * w + (tx as usize);
                 let dr = tr - src_r[col];
                 let dg = tg - src_g[col];
                 let db = tb - src_b[col];
@@ -238,7 +244,7 @@ impl ProblemData {
                 best_val[TOP_M - 1]
             };
 
-            let max_r = tx.max(s_i - 1 - tx).max(ty).max(s_i - 1 - ty);
+            let max_r = tx.max(w_i - 1 - tx).max(ty).max(h_i - 1 - ty);
             for r in 1..=max_r {
                 let r_u = r as u64;
                 let min_sp_r = r_u * r_u * sw;
@@ -247,9 +253,9 @@ impl ProblemData {
                 }
 
                 let x_lo = (tx - r).max(0);
-                let x_hi = (tx + r).min(s_i - 1);
+                let x_hi = (tx + r).min(w_i - 1);
                 let y_lo = (ty - r).max(0);
-                let y_hi = (ty + r).min(s_i - 1);
+                let y_hi = (ty + r).min(h_i - 1);
                 let r2 = (r * r) as u64;
 
                 macro_rules! check_cell {
@@ -274,7 +280,7 @@ impl ProblemData {
                 }
 
                 if ty - r >= 0 {
-                    let row_off = (ty - r) as usize * s;
+                    let row_off = (ty - r) as usize * w;
                     for sx in x_lo..=x_hi {
                         let dx = (sx - tx) as i64;
                         let d2 = r2 + (dx * dx) as u64;
@@ -282,8 +288,8 @@ impl ProblemData {
                     }
                 }
 
-                if ty + r < s_i {
-                    let row_off = (ty + r) as usize * s;
+                if ty + r < h_i {
+                    let row_off = (ty + r) as usize * w;
                     for sx in x_lo..=x_hi {
                         let dx = (sx - tx) as i64;
                         let d2 = r2 + (dx * dx) as u64;
@@ -299,15 +305,15 @@ impl ProblemData {
                         for sy in y_inner_lo..=y_inner_hi {
                             let dy = (sy - ty) as i64;
                             let d2 = r2 + (dy * dy) as u64;
-                            check_cell!(sy as usize * s + sx, d2);
+                            check_cell!(sy as usize * w + sx, d2);
                         }
                     }
-                    if tx + r < s_i {
+                    if tx + r < w_i {
                         let sx = (tx + r) as usize;
                         for sy in y_inner_lo..=y_inner_hi {
                             let dy = (sy - ty) as i64;
                             let d2 = r2 + (dy * dy) as u64;
-                            check_cell!(sy as usize * s + sx, d2);
+                            check_cell!(sy as usize * w + sx, d2);
                         }
                     }
                 }
@@ -359,12 +365,12 @@ impl Default for RowCache {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GpuAuctionParams {
-    sidelen: u32,
+    grid_w: u32,
     n_pixels: u32,
     spatial_weight: u32,
     batch_len: u32,
     dispatch_x: u32,
-    _pad0: u32,
+    grid_h: u32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -417,7 +423,8 @@ struct GpuTopKSolver {
     staging_buf: wgpu::Buffer,
     packed_prices_scratch: Vec<GpuU64>,
     max_batch: usize,
-    sidelen: u32,
+    grid_w: u32,
+    grid_h: u32,
     n_pixels: u32,
     spatial_weight: u32,
 }
@@ -435,7 +442,8 @@ impl GpuTopKSolver {
 
         let spatial_weight = u32::try_from(prob.spatial_weight).ok()?;
         let n = prob.n;
-        let sidelen = prob.sidelen as u32;
+        let grid_w = prob.width as u32;
+        let grid_h = prob.height as u32;
         let max_batch = n;
 
         let out_bytes = (max_batch * std::mem::size_of::<GpuTopKOut>()) as u64;
@@ -467,12 +475,12 @@ impl GpuTopKSolver {
         use wgpu::util::DeviceExt;
 
         let init_params = GpuAuctionParams {
-            sidelen,
+            grid_w,
             n_pixels: n as u32,
             spatial_weight,
             batch_len: 0,
             dispatch_x: 1,
-            _pad0: 0,
+            grid_h,
             _pad1: 0,
             _pad2: 0,
         };
@@ -659,14 +667,18 @@ impl GpuTopKSolver {
             staging_buf,
             packed_prices_scratch: vec![GpuU64 { lo: 0, hi: 0 }; n],
             max_batch,
-            sidelen,
+            grid_w,
+            grid_h,
             n_pixels: n as u32,
             spatial_weight,
         })
     }
 
     fn update_problem(&mut self, prob: &ProblemData) -> bool {
-        if prob.n != self.n_pixels as usize || prob.sidelen as u32 != self.sidelen {
+        if prob.n != self.n_pixels as usize
+            || prob.width as u32 != self.grid_w
+            || prob.height as u32 != self.grid_h
+        {
             return false;
         }
         let Ok(spatial_weight) = u32::try_from(prob.spatial_weight) else {
@@ -742,12 +754,12 @@ impl GpuTopKSolver {
         let dispatch_y = (batch_len as u32).div_ceil(dispatch_x);
 
         let params = GpuAuctionParams {
-            sidelen: self.sidelen,
+            grid_w: self.grid_w,
             n_pixels: self.n_pixels,
             spatial_weight: self.spatial_weight,
             batch_len: batch_len as u32,
             dispatch_x,
-            _pad0: 0,
+            grid_h: self.grid_h,
             _pad1: 0,
             _pad2: 0,
         };
@@ -887,7 +899,7 @@ impl HybridScanner {
             // Small batches finish faster on CPU cores than a single PCIe GPU submit+readback.
             let min_gpu_batch = if prob.spatial_weight == 0 {
                 48
-            } else if prob.sidelen >= 200 {
+            } else if prob.width.max(prob.height) >= 200 {
                 192
             } else {
                 384
@@ -1007,8 +1019,11 @@ fn relax_row_full(
     let sw = prob.spatial_weight;
 
     if sw > 0 && max_val_needed < u64::MAX {
-        let s = prob.sidelen;
-        let s_i = s as i32;
+        let w = prob.width;
+        let h = prob.height;
+        let w_i = w as i32;
+        let h_i = h as i32;
+        let max_dim_i = w_i.max(h_i);
         let tx = prob.tgt_x[row];
         let ty = prob.tgt_y[row];
         let tr = prob.tgt_r[row];
@@ -1018,12 +1033,12 @@ fn relax_row_full(
 
         let sp_w_bound = (max_val_needed as f64).sqrt().ceil() as u64 + 1;
         let d2_bound = sp_w_bound / sw + 1;
-        let r_max = ((d2_bound as f64).sqrt().ceil() as i32 + 1).min(s_i);
+        let r_max = ((d2_bound as f64).sqrt().ceil() as i32 + 1).min(max_dim_i);
 
         let x_lo = (tx - r_max).max(0) as usize;
-        let x_hi = (tx + r_max).min(s_i - 1) as usize;
+        let x_hi = (tx + r_max).min(w_i - 1) as usize;
         let y_lo = (ty - r_max).max(0) as usize;
-        let y_hi = (ty + r_max).min(s_i - 1) as usize;
+        let y_hi = (ty + r_max).min(h_i - 1) as usize;
         let box_area = (x_hi - x_lo + 1) * (y_hi - y_lo + 1);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1035,7 +1050,7 @@ fn relax_row_full(
                 .flat_map_iter(|sy| {
                     let dy = (sy as i32 - ty) as i64;
                     let dy2 = (dy * dy) as u64;
-                    let row_off = sy * s;
+                    let row_off = sy * w;
                     (x_lo..=x_hi).filter_map(move |sx| {
                         let j = row_off + sx;
                         if visited[j] {
@@ -1087,7 +1102,7 @@ fn relax_row_full(
         for sy in y_lo..=y_hi {
             let dy = (sy as i32 - ty) as i64;
             let dy2 = (dy * dy) as u64;
-            let row_off = sy * s;
+            let row_off = sy * w;
             for sx in x_lo..=x_hi {
                 let j = row_off + sx;
                 if visited[j] {
@@ -1479,6 +1494,30 @@ fn augment_epsilon_sap_multisource(
 // Core Epsilon-Scaling Cached Auction + Lazy-Edge SAP Solver
 // ============================================================================
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoSolverMode {
+    FastVideo,
+    ExactOptimal,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl VideoSolverMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoSolverMode::FastVideo => "fast video (GPU + CPU, warm-start)",
+            VideoSolverMode::ExactOptimal => "exact optimal (GPU + CPU, eps=1)",
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct VideoWarmState {
+    prices: Vec<u64>,
+    row_to_col: Vec<u32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_optimal_fast<S: ProgressSink>(
     source_pixels: &[(u8, u8, u8)],
@@ -1494,6 +1533,7 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
         source_pixels,
         target_pixels,
         weights,
+        sidelen,
         sidelen,
         proximity_importance,
     );
@@ -1511,6 +1551,9 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
         #[cfg(not(target_arch = "wasm32"))]
         cancel,
         true,
+        false,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
     )
 }
 
@@ -1518,45 +1561,144 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
 fn solve_with_scanner<S: ProgressSink>(
     prob: &ProblemData,
     source_pixels: &[(u8, u8, u8)],
-    sidelen: u32,
+    preview_sidelen: u32,
     scanner: &mut HybridScanner,
     tx: &mut S,
     #[cfg(not(target_arch = "wasm32"))] cancel: Option<&Arc<AtomicBool>>,
     emit_previews: bool,
+    fast_video: bool,
+    #[cfg(not(target_arch = "wasm32"))] warm_state: Option<&mut VideoWarmState>,
 ) -> Option<Vec<usize>> {
     let n = prob.n;
-
-    let mut sum_id_cost: u128 = 0;
-    let mut max_id_cost: u64 = 0;
-    for i in 0..n {
-        let c = prob.cost(i, i);
-        sum_id_cost += c as u128;
-        if c > max_id_cost {
-            max_id_cost = c;
-        }
+    if n == 0 {
+        return Some(Vec::new());
     }
-    if max_id_cost == 0 {
+
+    // Fast path: if every target pixel has identical (r, g, b, weight), then the total color
+    // cost is mathematically constant across all permutations, so identity is globally optimal!
+    let (r0, g0, b0, w0) = (prob.tgt_r[0], prob.tgt_g[0], prob.tgt_b[0], prob.tgt_w[0]);
+    let uniform_target = (1..n).all(|i| {
+        prob.tgt_r[i] == r0 && prob.tgt_g[i] == g0 && prob.tgt_b[i] == b0 && prob.tgt_w[i] == w0
+    });
+    if uniform_target {
         return Some((0..n).collect());
     }
 
-    let avg_id_cost = (sum_id_cost / n as u128) as u64;
-    let start_eps = (max_id_cost / 8).max(avg_id_cost / 2).max(1);
+    let mut row_to_col = vec![UNASSIGNED; n];
+    let mut col_to_row = vec![UNASSIGNED; n];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let (mut prices, warm_started): (Vec<u64>, bool) = if let Some(warm) = warm_state.as_deref() {
+        if fast_video && warm.prices.len() == n && warm.row_to_col.len() == n {
+            row_to_col.copy_from_slice(&warm.row_to_col);
+            for (r, &c) in row_to_col.iter().enumerate() {
+                if (c as usize) < n {
+                    col_to_row[c as usize] = r as u32;
+                }
+            }
+            (warm.prices.clone(), true)
+        } else {
+            (Vec::new(), false)
+        }
+    } else {
+        (Vec::new(), false)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (mut prices, warm_started): (Vec<u64>, bool) = (Vec::new(), false);
+
+    if !warm_started {
+        // Exact O(N) column-mean dual price pre-conditioning:
+        // Adding any constant p_0[j] >= 0 to column j shifts all bijections by the same constant,
+        // preserving exact optimality while eliminating giant symmetric price wars on flat / bimodal
+        // targets (such as Bad Apple black & white frames).
+        let mut w_sum: f64 = 0.0;
+        let mut wr_sum: f64 = 0.0;
+        let mut wg_sum: f64 = 0.0;
+        let mut wb_sum: f64 = 0.0;
+        let mut wt2_sum: f64 = 0.0;
+        for i in 0..n {
+            let w = prob.tgt_w[i] as f64;
+            let tr = prob.tgt_r[i] as f64;
+            let tg = prob.tgt_g[i] as f64;
+            let tb = prob.tgt_b[i] as f64;
+            w_sum += w;
+            wr_sum += w * tr;
+            wg_sum += w * tg;
+            wb_sum += w * tb;
+            wt2_sum += w * (tr * tr + tg * tg + tb * tb);
+        }
+        let inv_n = 1.0 / n as f64;
+        let mut mean_col_cost = vec![0u64; n];
+        let mut max_mean_cost = 0u64;
+        for (j, mean_slot) in mean_col_cost.iter_mut().enumerate() {
+            let sr = prob.src_r[j] as f64;
+            let sg = prob.src_g[j] as f64;
+            let sb = prob.src_b[j] as f64;
+            let s2 = sr * sr + sg * sg + sb * sb;
+            let mean = ((wt2_sum - 2.0 * (wr_sum * sr + wg_sum * sg + wb_sum * sb) + w_sum * s2)
+                * inv_n)
+                .max(0.0) as u64;
+            *mean_slot = mean;
+            if mean > max_mean_cost {
+                max_mean_cost = mean;
+            }
+        }
+        prices = mean_col_cost
+            .iter()
+            .map(|&m| max_mean_cost.saturating_sub(m))
+            .collect();
+    }
+
+    let mut min_eff_id: u64 = u64::MAX;
+    let mut max_eff_id: u64 = 0;
+    let mut sum_eff_id: u128 = 0;
+    let mut max_raw_id: u64 = 0;
+    for (i, &p) in prices.iter().enumerate() {
+        let raw = prob.cost(i, i);
+        if raw > max_raw_id {
+            max_raw_id = raw;
+        }
+        let eff = raw.saturating_add(p);
+        if eff < min_eff_id {
+            min_eff_id = eff;
+        }
+        if eff > max_eff_id {
+            max_eff_id = eff;
+        }
+        sum_eff_id += eff as u128;
+    }
+    if max_raw_id == 0 {
+        return Some((0..n).collect());
+    }
+
+    let spread_max = max_eff_id.saturating_sub(min_eff_id);
+    let spread_avg = ((sum_eff_id / n as u128) as u64).saturating_sub(min_eff_id);
+
+    // In FastVideo mode, stop at a visually-exact epsilon (~0.01% of full color cost, <4/255 RGB)
+    // to skip the final tie-breaking phases on flat/bimodal video regions.
+    let min_eps = if fast_video {
+        (spread_max / 4_000).clamp(1, 5_000)
+    } else {
+        1
+    };
+    let start_eps = if warm_started {
+        (spread_max / 32).max(spread_avg / 8).max(min_eps)
+    } else {
+        (spread_max / 8).max(spread_avg / 2).max(min_eps)
+    };
 
     let mut eps_schedule: Vec<u64> = Vec::new();
     let mut e = start_eps;
     loop {
         eps_schedule.push(e);
-        if e <= 1 {
+        if e <= min_eps {
             break;
         }
         let next = e / EPS_DIVISOR;
-        e = if next < 1 { 1 } else { next };
+        e = if next < min_eps { min_eps } else { next };
     }
     let total_phases = eps_schedule.len();
 
-    let mut prices = vec![0u64; n];
-    let mut row_to_col = vec![UNASSIGNED; n];
-    let mut col_to_row = vec![UNASSIGNED; n];
     let mut caches = vec![RowCache::default(); n];
 
     let mut ready_queue: Vec<u32> = Vec::with_capacity(n);
@@ -1584,9 +1726,13 @@ fn solve_with_scanner<S: ProgressSink>(
         ready_queue.clear();
         needs_scan.clear();
 
-        if phase_idx == 0 {
+        if phase_idx == 0 && !warm_started {
             needs_scan.extend(0..n as u32);
         } else {
+            if phase_idx == 0 && warm_started {
+                let all_rows: Vec<u32> = (0..n as u32).collect();
+                scanner.refill(prob, &all_rows, &prices, &mut caches);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let statuses: Vec<u8> = (0..n)
                 .into_par_iter()
@@ -1783,10 +1929,17 @@ fn solve_with_scanner<S: ProgressSink>(
                         break;
                     }
                 } else {
-                    let trigger_sap = (unassigned_count <= 8 && rounds_without_drop >= 6)
-                        || (unassigned_count <= 32 && rounds_without_drop >= 16)
-                        || (unassigned_count <= 128 && rounds_without_drop >= 40)
-                        || (rounds_without_drop >= 100 && unassigned_count <= n / 16);
+                    let trigger_sap = if fast_video {
+                        (unassigned_count <= 32 && rounds_without_drop >= 4)
+                            || (unassigned_count <= 128 && rounds_without_drop >= 10)
+                            || (unassigned_count <= 512 && rounds_without_drop >= 24)
+                            || (rounds_without_drop >= 40 && unassigned_count <= n / 8)
+                    } else {
+                        (unassigned_count <= 8 && rounds_without_drop >= 6)
+                            || (unassigned_count <= 32 && rounds_without_drop >= 16)
+                            || (unassigned_count <= 128 && rounds_without_drop >= 40)
+                            || (rounds_without_drop >= 100 && unassigned_count <= n / 16)
+                    };
 
                     if trigger_sap {
                         // Refresh any stale RowCaches in ONE blazing-fast GPU+CPU batch so
@@ -1916,10 +2069,10 @@ fn solve_with_scanner<S: ProgressSink>(
                     .enumerate()
                     .map(|(i, &c)| if c == UNASSIGNED { i } else { c as usize })
                     .collect();
-                let data = make_new_img(source_pixels, &preview_assign, sidelen);
+                let data = make_new_img(source_pixels, &preview_assign, preview_sidelen);
                 tx.send(ProgressMsg::UpdatePreview {
-                    width: sidelen,
-                    height: sidelen,
+                    width: preview_sidelen,
+                    height: preview_sidelen,
                     data,
                 });
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1957,10 +2110,10 @@ fn solve_with_scanner<S: ProgressSink>(
                 .enumerate()
                 .map(|(i, &c)| if c == UNASSIGNED { i } else { c as usize })
                 .collect();
-            let data = make_new_img(source_pixels, &current_assign, sidelen);
+            let data = make_new_img(source_pixels, &current_assign, preview_sidelen);
             tx.send(ProgressMsg::UpdatePreview {
-                width: sidelen,
-                height: sidelen,
+                width: preview_sidelen,
+                height: preview_sidelen,
                 data,
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -1974,17 +2127,25 @@ fn solve_with_scanner<S: ProgressSink>(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(warm) = warm_state {
+        warm.prices = prices;
+        warm.row_to_col = row_to_col.clone();
+    }
+
     Some(row_to_col.into_iter().map(|c| c as usize).collect())
 }
 
 /// Reusable hybrid GPU + multi-core CPU solver session for multi-frame video generation.
 /// Compiles the WGSL compute pipeline and allocates GPU buffers once, then reuses them
-/// (along with the live GPU/CPU auto-balancer ratio) across all frames of the video.
+/// (along with the live GPU/CPU auto-balancer ratio and optional warm-start state) across all frames.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OptimalFastSession {
-    sidelen: u32,
+    width: u32,
+    height: u32,
     gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
     scanner: Option<HybridScanner>,
+    warm_state: VideoWarmState,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1997,11 +2158,13 @@ impl ProgressSink for NoopSink {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OptimalFastSession {
-    pub fn new(sidelen: u32, gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>) -> Self {
+    pub fn new(width: u32, height: u32, gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>) -> Self {
         Self {
-            sidelen,
+            width,
+            height,
             gpu_ctx,
             scanner: None,
+            warm_state: VideoWarmState::default(),
         }
     }
 
@@ -2009,19 +2172,23 @@ impl OptimalFastSession {
         self.scanner.as_ref().is_some_and(HybridScanner::has_gpu)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn solve_frame(
         &mut self,
         source_pixels: &[(u8, u8, u8)],
         target_pixels: &[(u8, u8, u8)],
         weights: &[i64],
         proximity_importance: i64,
+        mode: VideoSolverMode,
+        chain_frames: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Option<Vec<usize>> {
         let prob = ProblemData::new(
             source_pixels,
             target_pixels,
             weights,
-            self.sidelen,
+            self.width,
+            self.height,
             proximity_importance,
         );
         if let Some(scanner) = self.scanner.as_mut() {
@@ -2031,15 +2198,31 @@ impl OptimalFastSession {
         }
         let scanner = self.scanner.as_mut().unwrap();
         let mut sink = NoopSink;
-        solve_with_scanner(
+        let fast_video = mode == VideoSolverMode::FastVideo;
+        let result = solve_with_scanner(
             &prob,
             source_pixels,
-            self.sidelen,
+            self.width,
             scanner,
             &mut sink,
             Some(cancel),
             false,
-        )
+            fast_video,
+            if fast_video {
+                Some(&mut self.warm_state)
+            } else {
+                None
+            },
+        )?;
+
+        if fast_video && chain_frames && self.warm_state.prices.len() == result.len() {
+            let n = result.len();
+            let next_prices: Vec<u64> = result.iter().map(|&c| self.warm_state.prices[c]).collect();
+            self.warm_state.prices = next_prices;
+            self.warm_state.row_to_col = (0..n as u32).collect();
+        }
+
+        Some(result)
     }
 }
 
@@ -2131,17 +2314,6 @@ mod tests {
         fn send(&mut self, _msg: ProgressMsg) {}
     }
 
-    struct CaptureDoneSink {
-        done: Option<Preset>,
-    }
-    impl ProgressSink for CaptureDoneSink {
-        fn send(&mut self, msg: ProgressMsg) {
-            if let ProgressMsg::Done(p) = msg {
-                self.done = Some(p);
-            }
-        }
-    }
-
     fn verify_bijection(assignments: &[usize], n: usize) {
         assert_eq!(assignments.len(), n);
         let mut seen = vec![false; n];
@@ -2179,7 +2351,7 @@ mod tests {
         let prices: Vec<u64> = (0..n).map(|_| rng.gen_range(0..50_000_000u64)).collect();
 
         for &prox in &[0i64, 13i64, 50i64] {
-            let prob = ProblemData::new(&src, &tgt, &weights, sidelen, prox);
+            let prob = ProblemData::new(&src, &tgt, &weights, sidelen, sidelen, prox);
             let Some(mut gpu) = GpuTopKSolver::try_new_standalone(&prob) else {
                 eprintln!("No GPU adapter available in test environment; skipping GPU parity test");
                 return;
@@ -2378,42 +2550,6 @@ mod tests {
                 settings.proximity_importance,
                 elapsed.as_secs_f64()
             );
-
-            if sidelen <= 128 && prox_slider == 13 {
-                let unprocessed = UnprocessedPreset {
-                    name: "bench".into(),
-                    width: img.width(),
-                    height: img.height(),
-                    source_img: img.clone().into_raw(),
-                };
-                let mut sink = CaptureDoneSink { done: None };
-                let cancel = Arc::new(AtomicBool::new(false));
-                let tg = Instant::now();
-                crate::app::calculate::process_genetic(
-                    unprocessed,
-                    settings.clone(),
-                    &mut sink,
-                    cancel,
-                )
-                .unwrap();
-                let gen_elapsed = tg.elapsed();
-                let gen_assign = sink.done.unwrap().assignments;
-                let gen_cost = total_assignment_cost(
-                    &src,
-                    &tgt,
-                    &weights,
-                    sidelen,
-                    settings.proximity_importance,
-                    &gen_assign,
-                );
-                let quality_improvement = (gen_cost - cost) as f64 / gen_cost.max(1) as f64 * 100.0;
-                println!(
-                    "BENCH Genetic     {sidelen}x{sidelen} prox_slider={prox_slider} (eff={}): {:.3}s | cost={gen_cost} (OptimalFast is {:.2}% lower cost!)",
-                    settings.proximity_importance,
-                    gen_elapsed.as_secs_f64(),
-                    quality_improvement
-                );
-            }
         }
     }
 }

@@ -13,7 +13,7 @@ use egui_wgpu::wgpu;
 use image::{RgbImage, imageops};
 use uuid::Uuid;
 
-use crate::app::calculate::optimal_fast::OptimalFastSession;
+use crate::app::calculate::optimal_fast::{OptimalFastSession, VideoSolverMode};
 use crate::app::calculate::util::CropScale;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +63,7 @@ impl VideoQuality {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFraming {
+    NativeAspect,
     Fit,
     Crop,
     Stretch,
@@ -71,24 +72,69 @@ pub enum VideoFraming {
 impl VideoFraming {
     pub fn label(self) -> &'static str {
         match self {
-            VideoFraming::Fit => "fit (letterbox full video)",
+            VideoFraming::NativeAspect => "native video aspect ratio",
+            VideoFraming::Fit => "fit (letterbox square)",
             VideoFraming::Crop => "fill (square center crop)",
             VideoFraming::Stretch => "stretch to square",
         }
     }
 
-    fn ffmpeg_filter(self, sidelen: u32) -> String {
+    pub fn grid_dims(self, sidelen: u32, video_w: u32, video_h: u32) -> (u32, u32) {
+        let s = sidelen.clamp(32, 256);
         match self {
+            VideoFraming::NativeAspect if video_w > 0 && video_h > 0 => {
+                scale_dims_to_max(video_w, video_h, s, 16)
+            }
+            _ => (s, s),
+        }
+    }
+
+    pub fn output_dims(self, output_size: u32, grid_w: u32, grid_h: u32) -> (u32, u32) {
+        let target = output_size.max(grid_w.max(grid_h));
+        let (w, h) = match self {
+            VideoFraming::NativeAspect => scale_dims_to_max(grid_w, grid_h, target, 16),
+            _ => (target, target),
+        };
+        (ensure_even(w), ensure_even(h))
+    }
+
+    fn ffmpeg_filter(self, grid_w: u32, grid_h: u32) -> String {
+        match self {
+            VideoFraming::NativeAspect => {
+                format!("scale={grid_w}:{grid_h}:flags=lanczos")
+            }
             VideoFraming::Fit => format!(
-                "scale={s}:{s}:force_original_aspect_ratio=decrease,pad={s}:{s}:(ow-iw)/2:(oh-ih)/2:black",
-                s = sidelen
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+                w = grid_w,
+                h = grid_h
             ),
             VideoFraming::Crop => format!(
-                "crop=min(iw\\,ih):min(iw\\,ih),scale={s}:{s}:flags=lanczos",
-                s = sidelen
+                "crop=min(iw\\,ih):min(iw\\,ih),scale={w}:{h}:flags=lanczos",
+                w = grid_w,
+                h = grid_h
             ),
-            VideoFraming::Stretch => format!("scale={s}:{s}:flags=lanczos", s = sidelen),
+            VideoFraming::Stretch => format!("scale={grid_w}:{grid_h}:flags=lanczos"),
         }
+    }
+}
+
+fn ensure_even(v: u32) -> u32 {
+    let v = v.max(2);
+    if v % 2 == 0 { v } else { v + 1 }
+}
+
+fn scale_dims_to_max(src_w: u32, src_h: u32, max_side: u32, min_side: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return (max_side, max_side);
+    }
+    if src_w >= src_h {
+        let h = ((max_side as f64 * src_h as f64) / src_w as f64).round() as u32;
+        let h = ensure_even(h.clamp(min_side, max_side));
+        (ensure_even(max_side), h)
+    } else {
+        let w = ((max_side as f64 * src_w as f64) / src_h as f64).round() as u32;
+        let w = ensure_even(w.clamp(min_side, max_side));
+        (w, ensure_even(max_side))
     }
 }
 
@@ -215,6 +261,7 @@ pub struct VideoJobConfig {
     pub sidelen: u32,
     pub output_size: u32,
     pub proximity_importance: i64,
+    pub solver_mode: VideoSolverMode,
     pub chain_frames: bool,
     pub framing: VideoFraming,
     pub frame_range: FrameRange,
@@ -225,9 +272,11 @@ pub struct GeneratedVideo {
     pub mp4_path: PathBuf,
     pub fps: f32,
     pub source_start_frame: u32,
-    pub preview_sidelen: u32,
+    pub preview_width: u32,
+    pub preview_height: u32,
     pub frames: Vec<Vec<u8>>,
-    pub output_size: u32,
+    pub output_width: u32,
+    pub output_height: u32,
     pub suggested_filename: String,
     pub used_gpu: bool,
     pub total_elapsed_secs: f32,
@@ -243,7 +292,8 @@ pub enum VideoProgressMsg {
         frame_index: u32,
         total_expected: Option<u32>,
         source_frame_number: u32,
-        preview_sidelen: u32,
+        preview_width: u32,
+        preview_height: u32,
         preview_rgb: Vec<u8>,
         using_gpu: bool,
         avg_ms_per_frame: f32,
@@ -671,18 +721,18 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result
     Ok(true)
 }
 
-fn make_preview_frame(rgb: &[u8], sidelen: u32, preview_sidelen: u32) -> Vec<u8> {
-    if sidelen == preview_sidelen {
+fn make_preview_frame(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    preview_w: u32,
+    preview_h: u32,
+) -> Vec<u8> {
+    if src_w == preview_w && src_h == preview_h {
         return rgb.to_vec();
     }
-    let img = RgbImage::from_raw(sidelen, sidelen, rgb.to_vec()).expect("valid rgb frame");
-    imageops::resize(
-        &img,
-        preview_sidelen,
-        preview_sidelen,
-        imageops::FilterType::Nearest,
-    )
-    .into_raw()
+    let img = RgbImage::from_raw(src_w, src_h, rgb.to_vec()).expect("valid rgb frame");
+    imageops::resize(&img, preview_w, preview_h, imageops::FilterType::Nearest).into_raw()
 }
 
 pub fn spawn_video_generation(
@@ -736,27 +786,29 @@ fn run_video_generation(
     let (start_1based, end_1based) = config.frame_range.resolve(total_hint)?;
     let expected_count = end_1based.map(|e| e.saturating_sub(start_1based) + 1);
 
-    let sidelen = config.sidelen.clamp(32, 256);
-    let n_pixels = (sidelen * sidelen) as usize;
+    let (grid_w, grid_h) = config
+        .framing
+        .grid_dims(config.sidelen, info.width, info.height);
+    let n_pixels = (grid_w * grid_h) as usize;
     let frame_bytes = n_pixels * 3;
-    let output_size = config.output_size.max(sidelen);
-    let output_size = if output_size % 2 == 0 {
-        output_size
-    } else {
-        output_size + 1
-    };
+    let (output_w, output_h) = config
+        .framing
+        .output_dims(config.output_size, grid_w, grid_h);
 
     // Prepare source pixels from user's input image
-    let cropped_source = config.source_crop.apply(&config.source_image, sidelen);
+    let cropped_source = config
+        .source_crop
+        .apply_rect(&config.source_image, grid_w, grid_h);
     let mut current_source_pixels: Vec<(u8, u8, u8)> = cropped_source
         .pixels()
         .map(|p| (p[0], p[1], p[2]))
         .collect();
     let weights = vec![255i64; n_pixels];
-    let scaled_prox = (config.proximity_importance as f32 / (sidelen as f32 / 128.0)) as i64;
+    let avg_side = ((grid_w * grid_h) as f32).sqrt();
+    let scaled_prox = (config.proximity_importance as f32 / (avg_side / 128.0)) as i64;
 
     // Build decoder filter chain
-    let framing_vf = config.framing.ffmpeg_filter(sidelen);
+    let framing_vf = config.framing.ffmpeg_filter(grid_w, grid_h);
     let vf = match (start_1based, end_1based) {
         (1, None) => framing_vf,
         (s, None) => format!(
@@ -803,8 +855,8 @@ fn run_video_generation(
     let mp4_path = out_dir.join(format!("obamify_video_{}.mp4", Uuid::new_v4()));
 
     let fps_str = format!("{:.4}", info.fps.max(1.0));
-    let size_str = format!("{sidelen}x{sidelen}");
-    let out_scale = format!("scale={output_size}:{output_size}:flags=neighbor");
+    let size_str = format!("{grid_w}x{grid_h}");
+    let out_scale = format!("scale={output_w}:{output_h}:flags=neighbor");
     let use_audio = config.include_audio && info.has_audio;
 
     let mut enc_cmd = Command::new(&ffmpeg);
@@ -862,13 +914,14 @@ fn run_video_generation(
         .ok_or_else(|| "failed to capture encoder stdin".to_owned())?;
     let mut enc_writer = BufWriter::with_capacity(frame_bytes * 2, enc_stdin);
 
-    let mut session = OptimalFastSession::new(sidelen, gpu_ctx);
+    let mut session = OptimalFastSession::new(grid_w, grid_h, gpu_ctx);
 
     // Keep in-app playback RAM reasonable even for full 6,500+ frame videos at high resolution
-    let preview_sidelen = if expected_count.unwrap_or(1000) > 600 && sidelen > 128 {
-        128
+    let (preview_w, preview_h) = if expected_count.unwrap_or(1000) > 600 && grid_w.max(grid_h) > 128
+    {
+        scale_dims_to_max(grid_w, grid_h, 128, 16)
     } else {
-        sidelen
+        (grid_w, grid_h)
     };
 
     let mut raw_target_buf = vec![0u8; frame_bytes];
@@ -880,9 +933,10 @@ fn run_video_generation(
     let solve_start = Instant::now();
     let mut frame_idx: u32 = 0;
 
-    let _ = tx.send(VideoProgressMsg::Status(
-        "solving frames (optimal GPU + CPU)...".to_owned(),
-    ));
+    let _ = tx.send(VideoProgressMsg::Status(format!(
+        "solving {grid_w}x{grid_h} frames ({})...",
+        config.solver_mode.label()
+    )));
 
     while read_exact_or_eof(&mut dec_reader, &mut raw_target_buf)
         .map_err(|e| format!("error reading decoded video frame: {e}"))?
@@ -907,6 +961,8 @@ fn run_video_generation(
             &target_pixels,
             &weights,
             scaled_prox,
+            config.solver_mode,
+            config.chain_frames,
             cancel,
         ) else {
             drop(enc_writer);
@@ -944,7 +1000,7 @@ fn run_video_generation(
             .write_all(&solved_rgb)
             .map_err(|e| format!("error writing frame to MP4 encoder: {e}"))?;
 
-        let preview_rgb = make_preview_frame(&solved_rgb, sidelen, preview_sidelen);
+        let preview_rgb = make_preview_frame(&solved_rgb, grid_w, grid_h, preview_w, preview_h);
         playback_frames.push(preview_rgb.clone());
 
         frame_idx += 1;
@@ -953,7 +1009,8 @@ fn run_video_generation(
             frame_index: frame_idx,
             total_expected: expected_count,
             source_frame_number: start_1based + frame_idx - 1,
-            preview_sidelen,
+            preview_width: preview_w,
+            preview_height: preview_h,
             preview_rgb,
             using_gpu: session.is_using_gpu(),
             avg_ms_per_frame: avg_ms,
@@ -994,19 +1051,22 @@ fn run_video_generation(
         .and_then(|s| s.to_str())
         .unwrap_or("video");
     let suggested_filename = format!(
-        "obamified_{}_{}_{}px.mp4",
+        "obamified_{}_{}_{}x{}.mp4",
         stem,
         config.frame_range.suffix(),
-        sidelen
+        grid_w,
+        grid_h
     );
 
     let _ = tx.send(VideoProgressMsg::Done(GeneratedVideo {
         mp4_path,
         fps: info.fps.max(1.0),
         source_start_frame: start_1based,
-        preview_sidelen,
+        preview_width: preview_w,
+        preview_height: preview_h,
         frames: playback_frames,
-        output_size,
+        output_width: output_w,
+        output_height: output_h,
         suggested_filename,
         used_gpu: session.is_using_gpu(),
         total_elapsed_secs: started.elapsed().as_secs_f32(),
@@ -1065,5 +1125,20 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
         assert!((info.duration_secs - 232.13).abs() < 0.01);
         assert_eq!(info.estimated_frames, 6964);
         assert!(info.has_audio);
+    }
+
+    #[test]
+    fn test_native_aspect_dimensions() {
+        // 1444x1080 (~4:3) at sidelen=128 -> 128x96
+        let (gw, gh) = VideoFraming::NativeAspect.grid_dims(128, 1444, 1080);
+        assert_eq!((gw, gh), (128, 96));
+        let (ow, oh) = VideoFraming::NativeAspect.output_dims(512, gw, gh);
+        assert_eq!((ow, oh), (512, 384));
+        assert_eq!(ow % 2, 0);
+        assert_eq!(oh % 2, 0);
+
+        // Portrait 1080x1920 (9:16) at sidelen=128 -> 72x128
+        let (pw, ph) = VideoFraming::NativeAspect.grid_dims(128, 1080, 1920);
+        assert_eq!((pw, ph), (72, 128));
     }
 }

@@ -1,11 +1,10 @@
 #[cfg(not(target_arch = "wasm32"))]
-use super::DRAWING_ALPHA;
-#[cfg(not(target_arch = "wasm32"))]
-use super::video_gui::VideoModeState;
+use super::video_gui::{VideoModeState, VideoTopBarAction};
 
 use super::GuiMode;
 use super::ObamifyApp;
 use crate::app::DEFAULT_RESOLUTION;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
@@ -41,10 +40,6 @@ struct GuiImageCache {
 
 pub(crate) struct GuiState {
     #[cfg(not(target_arch = "wasm32"))]
-    pub last_mouse_pos: Option<(f32, f32)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub drawing_color: [f32; 4],
-    #[cfg(not(target_arch = "wasm32"))]
     pub video: VideoModeState,
     mode: GuiMode,
     pub animate: bool,
@@ -69,20 +64,27 @@ impl GuiState {
         current_preset: usize,
         has_obamified_once: bool,
     ) -> GuiState {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut video = VideoModeState::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        video.enter_mode();
+
         GuiState {
+            #[cfg(not(target_arch = "wasm32"))]
+            animate: false,
+            #[cfg(target_arch = "wasm32")]
             animate: true,
             //fps_text: String::new(),
             presets,
+            #[cfg(not(target_arch = "wasm32"))]
+            mode: GuiMode::Video,
+            #[cfg(target_arch = "wasm32")]
             mode: GuiMode::Transform,
             show_progress_modal: None,
             last_progress: 0.0,
             process_cancelled: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
-            last_mouse_pos: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            drawing_color: [0.0, 0.0, 0.0, DRAWING_ALPHA],
-            #[cfg(not(target_arch = "wasm32"))]
-            video: VideoModeState::default(),
+            video,
             //currently_processing: None,
             //current_settings: GenerationSettings::default(),
             configuring_generation: None,
@@ -301,56 +303,29 @@ impl App for ObamifyApp {
                 |ui| {
                     match self.gui.mode {
                         #[cfg(not(target_arch = "wasm32"))]
-                        GuiMode::Video => {
-                            if self.gui.video.show_top_bar(ui) {
+                        GuiMode::Video => match self.gui.video.show_top_bar(ui) {
+                            VideoTopBarAction::None => {}
+                            VideoTopBarAction::OpenImageMode => {
                                 self.gui.video.leave_mode();
                                 self.gui.mode = GuiMode::Transform;
+                                self.gui.animate = true;
                             }
-                        }
-
-                        #[cfg(not(target_arch = "wasm32"))]
-                        GuiMode::Draw => {
-                            if ui.button("reset").clicked() {
-                                self.init_canvas(device, &rs.queue);
-                            }
-
-                            while let Some(msg) = self.get_latest_msg() {
-                                match msg {
-                                    ProgressMsg::UpdatePreview {
-                                        width,
-                                        height,
-                                        data,
-                                    } => {
-                                        let image =
-                                            image::ImageBuffer::from_vec(width, height, data);
-                                        self.preview_image = image;
-                                    }
-                                    ProgressMsg::Cancelled => {
-                                        self.gui.process_cancelled.store(false, Ordering::Relaxed);
-                                        self.preview_image = None;
-
-                                        ui.close();
-                                    }
-                                    ProgressMsg::UpdateAssignments(assignments) => {
-                                        self.sim.set_assignments(assignments, self.size.0)
-                                    }
-                                    ProgressMsg::Progress(_) => todo!(),
-                                    ProgressMsg::Done(_) => todo!(),
-                                    ProgressMsg::Error(_) => todo!(),
-                                }
-                            }
-
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("🏠")))
-                                .on_hover_text("transform mode")
-                                .clicked()
-                            {
-                                self.gui.mode = GuiMode::Transform;
-                                self.change_sim(device, &rs.queue, self.gui.presets[0].clone(), 0);
-                            }
-                        }
+                        },
 
                         GuiMode::Transform => {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                if ui
+                                    .button(egui::RichText::new("🎬 video mode").strong())
+                                    .on_hover_text("return to main video mode")
+                                    .clicked()
+                                {
+                                    self.gui.mode = GuiMode::Video;
+                                    self.gui.animate = false;
+                                    self.gui.video.enter_mode();
+                                }
+                                ui.separator();
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add(egui::Button::new("play transformation")).clicked() {
                                     self.gui.animate = true;
@@ -553,43 +528,13 @@ impl App for ObamifyApp {
                                     }
                                 }
                             });
-                            ui.separator();
-
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("✏")))
-                                .on_hover_text("drawing mode")
-                                .clicked()
+                            #[cfg(target_arch = "wasm32")]
                             {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    self.gui.mode = GuiMode::Draw;
-                                    self.init_canvas(device, &rs.queue);
-                                }
-
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    web_sys::window()
-                                        .unwrap()
-                                        .alert_with_message(
-                                            "drawing mode not available on the web version :(",
-                                        )
-                                        .ok();
-                                }
-                            }
-
-                            if ui
-                                .add(egui::Button::new(egui::RichText::new("🎬")))
-                                .on_hover_text("video mode")
-                                .clicked()
-                            {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    self.gui.mode = GuiMode::Video;
-                                    self.gui.animate = false;
-                                    self.gui.video.enter_mode();
-                                }
-
-                                #[cfg(target_arch = "wasm32")]
+                                ui.separator();
+                                if ui
+                                    .add(egui::Button::new(egui::RichText::new("🎬")))
+                                    .on_hover_text("video mode")
+                                    .clicked()
                                 {
                                     web_sys::window()
                                         .unwrap()
@@ -759,48 +704,7 @@ impl App for ObamifyApp {
                                                     .text("proximity importance"),
                                                 );
 
-                                                let algorithm_label = |alg: calculate::util::Algorithm| match alg {
-                                                    calculate::util::Algorithm::OptimalFast => {
-                                                        "optimal (GPU + CPU)"
-                                                    }
-                                                    calculate::util::Algorithm::Genetic => {
-                                                        "fast algorithm"
-                                                    }
-                                                    calculate::util::Algorithm::Optimal => {
-                                                        "optimal algorithm"
-                                                    }
-                                                };
-
-                                                egui::ComboBox::from_id_salt("algorithm_select")
-                                                    .selected_text(algorithm_label(
-                                                        settings.algorithm,
-                                                    ))
-                                                    .show_ui(ui, |ui| {
-                                                        ui.selectable_value(
-                                                            &mut settings.algorithm,
-                                                            calculate::util::Algorithm::OptimalFast,
-                                                            "optimal (GPU + CPU)",
-                                                        )
-                                                        .on_hover_text(
-                                                            "best quality using both GPU compute and all CPU cores",
-                                                        );
-                                                        ui.selectable_value(
-                                                            &mut settings.algorithm,
-                                                            calculate::util::Algorithm::Genetic,
-                                                            "fast algorithm",
-                                                        )
-                                                        .on_hover_text(
-                                                            "fast approximate swap heuristic (single-thread CPU)",
-                                                        );
-                                                        ui.selectable_value(
-                                                            &mut settings.algorithm,
-                                                            calculate::util::Algorithm::Optimal,
-                                                            "optimal algorithm",
-                                                        )
-                                                        .on_hover_text(
-                                                            "exact reference solver (very slow, single-thread CPU)",
-                                                        );
-                                                    });
+                                                ui.small("solver: optimal (GPU + CPU)");
                                             },
                                         );
                                     });
@@ -1061,10 +965,6 @@ impl App for ObamifyApp {
                                 let aspect = self.size.0 as f32 / self.size.1 as f32;
                                 let desired = full.x.min(full.y) * egui::vec2(1.0, aspect);
                                 ui.add(egui::Image::new((id, desired)).maintain_aspect_ratio(true));
-
-                                if matches!(self.gui.mode, GuiMode::Draw) {
-                                    self.handle_drawing(ctx, device, &rs.queue, ui, aspect);
-                                }
                             } else {
                                 ui.colored_label(Color32::LIGHT_RED, "Texture not ready");
                             }
@@ -1090,171 +990,6 @@ impl App for ObamifyApp {
                     },
                 );
             });
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(self.gui.mode, GuiMode::Draw) {
-            let number_keys = [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-                egui::Key::Num5,
-            ];
-
-            // DBECEE,383232, 6B5E57,D49976
-
-            let colors = [
-                ("black", 0x000000),
-                ("a", 0x86d9e3),
-                ("b", 0x383232),
-                ("c", 0xD49976),
-                ("d", 0x793025),
-            ];
-
-            for (idx, (_name, color)) in colors.iter().enumerate() {
-                if ctx.input(|i| i.key_pressed(number_keys[idx])) {
-                    let hex = *color;
-                    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
-                    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
-                    let b = (hex & 0xFF) as f32 / 255.0;
-                    let a = 0.5;
-
-                    self.gui.drawing_color = [r, g, b, a];
-                }
-            }
-            // show selected drawing color
-            egui::Area::new("drawing_color".into())
-                .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 30.0))
-                .show(ctx, |ui| {
-                    let rect_size = 30.0;
-                    let (rect, _resp) = ui.allocate_exact_size(
-                        egui::vec2(rect_size, rect_size),
-                        egui::Sense::hover(),
-                    );
-                    let color = egui::Color32::from_rgba_unmultiplied(
-                        (self.gui.drawing_color[0] * 255.0) as u8,
-                        (self.gui.drawing_color[1] * 255.0) as u8,
-                        (self.gui.drawing_color[2] * 255.0) as u8,
-                        255,
-                    );
-                    ui.painter().rect_filled(rect, 15.0, color);
-                    if ui.is_rect_visible(rect) {
-                        ui.painter().rect_stroke(
-                            rect,
-                            15.0,
-                            (2.0, egui::Color32::WHITE),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-
-                    // Keep the picker visible while hovering either the main swatch or the picker area.
-                    let spacing = 10.0;
-                    let btn_size = rect_size / 2.0;
-                    let gap = 4.0;
-
-                    // Layout picker row next to the swatch, vertically centered.
-                    let n_buttons = colors.len() as f32;
-                    let picker_width = n_buttons * btn_size + (n_buttons - 1.0).max(0.0) * gap;
-                    let picker_min =
-                        rect.min + egui::vec2(rect_size + spacing, (rect_size - btn_size) * 0.5);
-                    let picker_rect = egui::Rect::from_min_size(
-                        rect.min,
-                        egui::vec2(picker_width + rect_size + spacing, rect_size),
-                    );
-
-                    // Decide visibility purely from pointer position to avoid z-order flicker.
-                    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-                    let show_picker = ui.is_rect_visible(rect)
-                        && pointer_pos.is_some_and(|p| rect.contains(p) || picker_rect.contains(p));
-
-                    // Global visibility animation driver
-                    let base_t = ui
-                        .ctx()
-                        .animate_bool(egui::Id::new("color_picker_visible"), show_picker);
-
-                    // Helpers
-                    let saturate = |x: f32| x.clamp(0.0, 1.0);
-                    let smoothstep = |x: f32| {
-                        let x = saturate(x);
-                        x * x * (3.0 - 2.0 * x)
-                    };
-
-                    // Start position = centered under the main swatch so buttons "emerge" from it
-                    let start_pos = egui::pos2(
-                        rect.min.x + (rect_size - btn_size) * 0.5,
-                        rect.min.y + (rect_size - btn_size) * 0.5,
-                    );
-
-                    // Per-button stagger
-                    let per_btn_delay = 0.08_f32;
-                    // Ensure the last button still reaches t=1 when base_t=1
-                    let total_stagger = (n_buttons - 1.0).max(0.0) * per_btn_delay;
-                    let denom = (1.0 - total_stagger).max(1e-6);
-
-                    for (idx, (_name, hex)) in colors.iter().enumerate() {
-                        let rgba = {
-                            let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
-                            let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
-                            let b = (hex & 0xFF) as f32 / 255.0;
-                            let a = DRAWING_ALPHA;
-                            [r, g, b, a]
-                        };
-                        let i = idx as f32;
-
-                        // Staggered progress for each button; normalized so the last also reaches 1.0
-                        let raw = (base_t - per_btn_delay * i) / denom;
-                        let t_i = smoothstep(raw);
-
-                        // Only draw while animating or visible to avoid early reveal
-                        if t_i <= 0.001 {
-                            continue;
-                        }
-
-                        // Target position to the right of the swatch
-                        let end_pos = egui::pos2(picker_min.x + i * (btn_size + gap), picker_min.y);
-
-                        // Interpolate from under the swatch to the target
-                        let pos = egui::pos2(
-                            egui::lerp(start_pos.x..=end_pos.x, t_i),
-                            egui::lerp(start_pos.y..=end_pos.y, t_i),
-                        );
-
-                        egui::Area::new(egui::Id::new(format!("color_picker_btn_{idx}")))
-                            .fixed_pos(pos)
-                            .show(ctx, |ui| {
-                                let (btn_rect, btn_resp) = ui.allocate_exact_size(
-                                    egui::vec2(btn_size, btn_size),
-                                    egui::Sense::click(),
-                                );
-
-                                // Fade with the slide
-                                let a = (255.0 * t_i) as u8;
-                                let color32 = egui::Color32::from_rgba_unmultiplied(
-                                    (rgba[0] * 255.0) as u8,
-                                    (rgba[1] * 255.0) as u8,
-                                    (rgba[2] * 255.0) as u8,
-                                    a,
-                                );
-
-                                ui.painter().rect_filled(btn_rect, 15.0 / 2.0, color32);
-                                if ui.is_rect_visible(btn_rect) {
-                                    ui.painter().rect_stroke(
-                                        btn_rect,
-                                        15.0 / 2.0,
-                                        (
-                                            2.0,
-                                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, a),
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-
-                                if btn_resp.clicked() {
-                                    self.gui.drawing_color = rgba;
-                                }
-                            });
-                    }
-                });
-        }
 
         // continuous repaint for animation
         ctx.request_repaint();

@@ -7,9 +7,6 @@ use rayon::prelude::*;
 
 use crate::app::{SeedColor, SeedPos, preset::Preset};
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::app::preset::UnprocessedPreset;
-
 pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
     let imgpath = image::ImageBuffer::from_vec(
         source.inner.width,
@@ -20,7 +17,7 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
     let assignments = source.assignments;
 
     let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
-    let mut sim = Sim::new(source.inner.name, false);
+    let mut sim = Sim::new(source.inner.name);
     sim.cells = colors
         .iter()
         .map(|c| {
@@ -28,31 +25,13 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
             let g = c.rgba[1];
             let b = c.rgba[2];
             let luma = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-            let mut body = CellBody::new(0.0, 0.0, 0.0, 0.0, 0.13);
+            let mut body = CellBody::new(0.0, 0.0, 0.0, 0.0);
             body.luma = luma;
             body.cb = (b - luma).clamp(-1.0, 1.0);
             body.cr = (r - luma).clamp(-1.0, 1.0);
             body
         })
         .collect();
-
-    sim.set_assignments(assignments, sidelen);
-    (seeds_n as u32, seeds, colors, sim)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn init_canvas(
-    sidelen: u32,
-    source: UnprocessedPreset,
-) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
-    use crate::app::calculate::drawing_process::DRAWING_CANVAS_SIZE;
-    let imgpath =
-        image::ImageBuffer::from_vec(source.width, source.height, source.source_img).unwrap();
-    let assignments = (0..(DRAWING_CANVAS_SIZE * DRAWING_CANVAS_SIZE)).collect::<Vec<usize>>();
-
-    let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
-    let mut sim = Sim::new(source.name, true);
-    sim.cells = vec![CellBody::new(0.0, 0.0, 0.0, 0.0, 0.0); seeds_n];
 
     sim.set_assignments(assignments, sidelen);
     (seeds_n as u32, seeds, colors, sim)
@@ -121,14 +100,9 @@ pub struct CellBody {
 
     velx: f32,
     vely: f32,
-
-    dst_force: f32,
-    age: u32,
-    stroke_id: u32,
 }
 
 const PERSONAL_SPACE: f32 = 0.95;
-const ALIGNMENT_FACTOR: f32 = 0.8;
 
 #[inline(always)]
 fn squircle_scale(ca: f32, sa: f32) -> f32 {
@@ -156,12 +130,8 @@ fn smootherstep_deriv(t: f32) -> f32 {
     30.0 * t * t * u * u
 }
 
-fn factor_curve(x: f32) -> f32 {
-    (x * x * x).min(1000.0)
-}
-
 impl CellBody {
-    fn new(srcx: f32, srcy: f32, dstx: f32, dsty: f32, dst_force: f32) -> Self {
+    fn new(srcx: f32, srcy: f32, dstx: f32, dsty: f32) -> Self {
         Self {
             srcx,
             srcy,
@@ -180,27 +150,9 @@ impl CellBody {
             luma: 0.5,
             cb: 0.0,
             cr: 0.0,
-            dst_force,
             velx: 0.0,
             vely: 0.0,
-            age: 0,
-            stroke_id: 0,
         }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_age(&mut self, age: u32) {
-        self.age = age;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_dst_force(&mut self, force: f32) {
-        self.dst_force = force;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_stroke_id(&mut self, stroke_id: u32) {
-        self.stroke_id = stroke_id;
     }
 
     /// Evaluates guiding position `(gx, gy)`, exact analytical velocity `(gvx, gvy)` (px per
@@ -394,7 +346,6 @@ pub struct Sim {
     pub cells: Vec<CellBody>,
     name: String,
     reversed: bool,
-    canvas_mode: bool,
 
     // Transform-mode adaptive motion parameters (measured from assignment coherence)
     sim_time: f32,    // elapsed time in 60Hz ticks
@@ -406,16 +357,14 @@ pub struct Sim {
     // Reusable buffers to avoid per-frame allocations
     grid: SpatialGrid,
     snaps: Vec<NeighborSnap>,
-    stroke_ids: Vec<u32>,
 }
 
 impl Sim {
-    pub fn new(name: String, canvas_mode: bool) -> Self {
+    pub fn new(name: String) -> Self {
         Self {
             cells: Vec::new(),
             name,
             reversed: false,
-            canvas_mode,
             sim_time: 0.0,
             hold_ticks: 14.0,
             morph_ticks: 210.0,
@@ -423,7 +372,6 @@ impl Sim {
             settled: false,
             grid: SpatialGrid::new(),
             snaps: Vec::new(),
-            stroke_ids: Vec::new(),
         }
     }
 
@@ -432,7 +380,7 @@ impl Sim {
     }
 
     pub fn is_settled(&self) -> bool {
-        !self.canvas_mode && self.settled
+        self.settled
     }
 
     /// Recomputes per-pixel trajectories, area-preserving luminance-vortex rings, smooth wave
@@ -440,7 +388,7 @@ impl Sim {
     /// Automatically adapts to low-proximity vs high-proximity presets with no extra metadata!
     fn compute_motion_plan(&mut self, sidelen: u32) {
         let n = self.cells.len();
-        if n == 0 || self.canvas_mode {
+        if n == 0 {
             return;
         }
         let grid_dim = (n as f32).sqrt().round() as usize;
@@ -627,7 +575,6 @@ impl Sim {
             mem::swap(&mut cell.srcy, &mut cell.dsty);
             cell.velx = 0.0;
             cell.vely = 0.0;
-            cell.age = 0;
         }
         self.reversed = !self.reversed;
         self.sim_time = 0.0;
@@ -653,14 +600,7 @@ impl Sim {
     }
 
     fn step(&mut self, positions: &mut [SeedPos], sidelen: u32, dt_ticks: f32) {
-        if self.cells.is_empty() {
-            return;
-        }
-        if self.canvas_mode {
-            self.step_canvas(positions, sidelen, dt_ticks);
-            return;
-        }
-        if self.settled {
+        if self.cells.is_empty() || self.settled {
             return;
         }
 
@@ -926,168 +866,6 @@ impl Sim {
         }
     }
 
-    /// Drawing-mode live stroke-reactive dynamics (with fixed grid boundaries, fixed radial
-    /// speed limit, fixed stroke_id check, and zero-allocation parallel spatial grid).
-    fn step_canvas(&mut self, positions: &mut [SeedPos], sidelen: u32, dt_ticks: f32) {
-        let n = self.cells.len();
-        let grid_dim = (n as f32).sqrt().round() as usize;
-        let s = sidelen as f32;
-        let pixel_size = s / grid_dim as f32;
-        let personal_space = pixel_size * PERSONAL_SPACE;
-        let personal_space_sq = personal_space * personal_space;
-        let inv_ps = 1.0 / pixel_size.max(1e-5);
-        let wall_space = personal_space * 0.5;
-        let max_speed = (s / 2048.0).max(0.25) * 10.0;
-        let max_pos = s * (1.0 - 1e-5);
-
-        if self.snaps.len() != n {
-            self.snaps.resize(n, NeighborSnap::default());
-        }
-        if self.stroke_ids.len() != n {
-            self.stroke_ids.resize(n, 0);
-        }
-        for (((dst, sid), cell), pos) in self
-            .snaps
-            .iter_mut()
-            .zip(self.stroke_ids.iter_mut())
-            .zip(self.cells.iter())
-            .zip(positions.iter())
-        {
-            *dst = NeighborSnap {
-                x: pos.xy[0],
-                y: pos.xy[1],
-                vx: cell.velx,
-                vy: cell.vely,
-                inv_v: 0.0,
-                luma: cell.luma,
-                cb: cell.cb,
-                cr: cell.cr,
-            };
-            *sid = cell.stroke_id;
-        }
-        self.grid.build(positions, grid_dim, pixel_size);
-
-        let snaps = &self.snaps;
-        let stroke_ids = &self.stroke_ids;
-        let grid = &self.grid;
-
-        let update_one = |(i, (cell, pos)): (usize, (&mut CellBody, &mut SeedPos))| {
-            let px = pos.xy[0];
-            let py = pos.xy[1];
-            let mut ax = 0.0f32;
-            let mut ay = 0.0f32;
-
-            // Wall force
-            if px < wall_space {
-                ax += (wall_space - px) / wall_space;
-            } else if px > s - wall_space {
-                ax -= (px - (s - wall_space)) / wall_space;
-            }
-            if py < wall_space {
-                ay += (wall_space - py) / wall_space;
-            } else if py > s - wall_space {
-                ay -= (py - (s - wall_space)) / wall_space;
-            }
-
-            // Destination force
-            let elapsed = cell.age as f32 / 60.0;
-            let factor = if cell.dst_force == 0.0 {
-                0.1
-            } else {
-                factor_curve(elapsed * cell.dst_force)
-            };
-            let dx_d = cell.dstx - px;
-            let dy_d = cell.dsty - py;
-            let dist_d = fast_len(dx_d, dy_d);
-            ax += (dx_d * dist_d * factor) / s;
-            ay += (dy_d * dist_d * factor) / s;
-
-            // Neighbor interaction (fixed boundary check + non-singular kernel)
-            let col = ((px * inv_ps).floor() as i32).clamp(0, (grid_dim - 1) as i32) as usize;
-            let row = ((py * inv_ps).floor() as i32).clamp(0, (grid_dim - 1) as i32) as usize;
-            let x_lo = col.saturating_sub(1);
-            let x_hi = (col + 1).min(grid_dim - 1);
-            let y_lo = row.saturating_sub(1);
-            let y_hi = (row + 1).min(grid_dim - 1);
-
-            let mut avg_xvel = 0.0f32;
-            let mut avg_yvel = 0.0f32;
-            let mut count = 0.0f32;
-            let my_stroke = stroke_ids[i];
-
-            for nrow in y_lo..=y_hi {
-                let row_off = nrow * grid_dim;
-                for ncol in x_lo..=x_hi {
-                    for &other_u32 in grid.cell_slice(row_off + ncol) {
-                        let other = other_u32 as usize;
-                        if other == i {
-                            continue;
-                        }
-                        let nb = snaps[other];
-                        let dx = nb.x - px;
-                        let dy = nb.y - py;
-                        let d2 = dx * dx + dy * dy;
-                        if d2 >= personal_space_sq {
-                            continue;
-                        }
-                        let dist = d2.sqrt();
-                        if dist > 1e-4 {
-                            let weight = (personal_space - dist) / personal_space;
-                            let inv_d = 1.0 / dist;
-                            let nx = dx * inv_d;
-                            let ny = dy * inv_d;
-                            ax -= nx * weight;
-                            ay -= ny * weight;
-
-                            if my_stroke != 0 && my_stroke == stroke_ids[other] {
-                                ax += nx * weight * 0.7;
-                                ay += ny * weight * 0.7;
-                            }
-                            avg_xvel += nb.vx * weight;
-                            avg_yvel += nb.vy * weight;
-                            count += weight;
-                        }
-                    }
-                }
-            }
-
-            if count > 0.0 {
-                avg_xvel /= count;
-                avg_yvel /= count;
-                ax += (avg_xvel - cell.velx) * ALIGNMENT_FACTOR;
-                ay += (avg_yvel - cell.vely) * ALIGNMENT_FACTOR;
-            }
-
-            cell.velx = (cell.velx + ax * dt_ticks) * 0.94_f32.powf(dt_ticks);
-            cell.vely = (cell.vely + ay * dt_ticks) * 0.94_f32.powf(dt_ticks);
-
-            let speed2 = cell.velx * cell.velx + cell.vely * cell.vely;
-            if speed2 > max_speed * max_speed {
-                let s_cap = max_speed / speed2.sqrt();
-                cell.velx *= s_cap;
-                cell.vely *= s_cap;
-            }
-
-            pos.xy[0] = (pos.xy[0] + cell.velx * dt_ticks).clamp(0.0, max_pos);
-            pos.xy[1] = (pos.xy[1] + cell.vely * dt_ticks).clamp(0.0, max_pos);
-            cell.age = cell.age.saturating_add(1);
-        };
-
-        #[cfg(not(target_arch = "wasm32"))]
-        self.cells
-            .par_iter_mut()
-            .zip(positions.par_iter_mut())
-            .enumerate()
-            .for_each(update_one);
-
-        #[cfg(target_arch = "wasm32")]
-        self.cells
-            .iter_mut()
-            .zip(positions.iter_mut())
-            .enumerate()
-            .for_each(update_one);
-    }
-
     pub fn set_assignments(&mut self, assignments: Vec<usize>, sidelen: u32) {
         let width = (self.cells.len() as f32).sqrt().round() as usize;
         let pixelsize = sidelen as f32 / width as f32;
@@ -1104,17 +882,10 @@ impl Sim {
                 (src_y + 0.5) * pixelsize,
                 (dst_x + 0.5) * pixelsize,
                 (dst_y + 0.5) * pixelsize,
-                prev.dst_force,
             );
             cell.luma = prev.luma;
             cell.cb = prev.cb;
             cell.cr = prev.cr;
-            cell.age = prev.age;
-            cell.stroke_id = prev.stroke_id;
-            if self.canvas_mode {
-                cell.velx = prev.velx;
-                cell.vely = prev.vely;
-            }
             self.cells[src_idx] = cell;
         }
 
@@ -1130,7 +901,6 @@ impl Sim {
             for cell in &mut self.cells {
                 cell.velx = 0.0;
                 cell.vely = 0.0;
-                cell.age = 0;
             }
             self.sim_time = 0.0;
             self.settled = false;
