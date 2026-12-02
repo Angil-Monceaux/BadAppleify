@@ -409,6 +409,8 @@ struct GpuTopKSolver {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
+    src_buf: wgpu::Buffer,
+    tgt_buf: wgpu::Buffer,
     prices_buf: wgpu::Buffer,
     active_rows_buf: wgpu::Buffer,
     out_buf: wgpu::Buffer,
@@ -484,13 +486,13 @@ impl GpuTopKSolver {
         let src_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("auction_src_pixels"),
             contents: bytemuck::cast_slice(&packed_src),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let tgt_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("auction_tgt_pixels"),
             contents: bytemuck::cast_slice(&packed_tgt),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let prices_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -649,6 +651,8 @@ impl GpuTopKSolver {
             pipeline,
             bind_group,
             params_buf,
+            src_buf,
+            tgt_buf,
             prices_buf,
             active_rows_buf,
             out_buf,
@@ -659,6 +663,40 @@ impl GpuTopKSolver {
             n_pixels: n as u32,
             spatial_weight,
         })
+    }
+
+    fn update_problem(&mut self, prob: &ProblemData) -> bool {
+        if prob.n != self.n_pixels as usize || prob.sidelen as u32 != self.sidelen {
+            return false;
+        }
+        let Ok(spatial_weight) = u32::try_from(prob.spatial_weight) else {
+            return false;
+        };
+        let n = prob.n;
+        let packed_src: Vec<GpuPackedSrc> = (0..n)
+            .map(|j| GpuPackedSrc {
+                pos_xy: (prob.src_x[j] as u32) | ((prob.src_y[j] as u32) << 16),
+                rgb: (prob.src_r[j] as u32)
+                    | ((prob.src_g[j] as u32) << 8)
+                    | ((prob.src_b[j] as u32) << 16),
+            })
+            .collect();
+        let packed_tgt: Vec<GpuPackedTgt> = (0..n)
+            .map(|i| GpuPackedTgt {
+                pos_xy: (prob.tgt_x[i] as u32) | ((prob.tgt_y[i] as u32) << 16),
+                rgbw: (prob.tgt_r[i] as u32)
+                    | ((prob.tgt_g[i] as u32) << 8)
+                    | ((prob.tgt_b[i] as u32) << 16)
+                    | (((prob.tgt_w[i].min(255)) as u32) << 24),
+            })
+            .collect();
+
+        self.queue
+            .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(&packed_src));
+        self.queue
+            .write_buffer(&self.tgt_buf, 0, bytemuck::cast_slice(&packed_tgt));
+        self.spatial_weight = spatial_weight;
+        true
     }
 
     pub fn try_new_standalone(prob: &ProblemData) -> Option<Self> {
@@ -804,6 +842,21 @@ impl HybridScanner {
             0.0
         };
         Self { gpu, gpu_fraction }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_problem(&mut self, prob: &ProblemData) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            if !gpu.update_problem(prob) {
+                self.gpu = None;
+                self.gpu_fraction = 0.0;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_gpu(&self) -> bool {
+        self.gpu.is_some()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1444,6 +1497,33 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
         sidelen,
         proximity_importance,
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut scanner = HybridScanner::new(&prob, gpu_ctx);
+    #[cfg(target_arch = "wasm32")]
+    let mut scanner = HybridScanner::new(&prob);
+
+    solve_with_scanner(
+        &prob,
+        source_pixels,
+        sidelen,
+        &mut scanner,
+        tx,
+        #[cfg(not(target_arch = "wasm32"))]
+        cancel,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_with_scanner<S: ProgressSink>(
+    prob: &ProblemData,
+    source_pixels: &[(u8, u8, u8)],
+    sidelen: u32,
+    scanner: &mut HybridScanner,
+    tx: &mut S,
+    #[cfg(not(target_arch = "wasm32"))] cancel: Option<&Arc<AtomicBool>>,
+    emit_previews: bool,
+) -> Option<Vec<usize>> {
     let n = prob.n;
 
     let mut sum_id_cost: u128 = 0;
@@ -1473,11 +1553,6 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
         e = if next < 1 { 1 } else { next };
     }
     let total_phases = eps_schedule.len();
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut scanner = HybridScanner::new(&prob, gpu_ctx);
-    #[cfg(target_arch = "wasm32")]
-    let mut scanner = HybridScanner::new(&prob);
 
     let mut prices = vec![0u64; n];
     let mut row_to_col = vec![UNASSIGNED; n];
@@ -1609,7 +1684,7 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
 
             // 1) Refill any rows whose Top-12 cache expired (GPU + all CPU cores concurrently!)
             if !needs_scan.is_empty() {
-                scanner.refill(&prob, &needs_scan, &prices, &mut caches);
+                scanner.refill(prob, &needs_scan, &prices, &mut caches);
                 ready_queue.append(&mut needs_scan);
             }
 
@@ -1764,7 +1839,7 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
                             }
                         };
                         if !stale_rows.is_empty() {
-                            scanner.refill(&prob, &stale_rows, &prices, &mut caches);
+                            scanner.refill(prob, &stale_rows, &prices, &mut caches);
                         }
 
                         let mut unassigned_rows: Vec<usize> =
@@ -1781,7 +1856,7 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
                                 return None;
                             }
                             let matched_root = augment_epsilon_sap_multisource(
-                                &prob,
+                                prob,
                                 &unassigned_rows,
                                 eps,
                                 &mut prices,
@@ -1817,11 +1892,13 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
 
             // Periodic smooth progress update during long phases
             #[cfg(not(target_arch = "wasm32"))]
-            let should_preview = last_preview_time.elapsed().as_millis() >= 150;
+            let should_preview = emit_previews && last_preview_time.elapsed().as_millis() >= 150;
             #[cfg(target_arch = "wasm32")]
-            let should_preview = {
+            let should_preview = if emit_previews {
                 rounds_since_preview += 1;
                 rounds_since_preview >= 4
+            } else {
+                false
             };
             if should_preview {
                 let phase_frac = if initial_unassigned > 0 {
@@ -1869,33 +1946,101 @@ pub(crate) fn solve_optimal_fast<S: ProgressSink>(
             }
         }
 
-        let p = ((phase_idx + 1) as f32 / total_phases as f32).clamp(0.0, 0.99);
-        if p > progress_sent {
-            progress_sent = p;
-            tx.send(ProgressMsg::Progress(p));
-        }
-        let current_assign: Vec<usize> = row_to_col
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| if c == UNASSIGNED { i } else { c as usize })
-            .collect();
-        let data = make_new_img(source_pixels, &current_assign, sidelen);
-        tx.send(ProgressMsg::UpdatePreview {
-            width: sidelen,
-            height: sidelen,
-            data,
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            last_preview_time = std::time::Instant::now();
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            rounds_since_preview = 0;
+        if emit_previews {
+            let p = ((phase_idx + 1) as f32 / total_phases as f32).clamp(0.0, 0.99);
+            if p > progress_sent {
+                progress_sent = p;
+                tx.send(ProgressMsg::Progress(p));
+            }
+            let current_assign: Vec<usize> = row_to_col
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| if c == UNASSIGNED { i } else { c as usize })
+                .collect();
+            let data = make_new_img(source_pixels, &current_assign, sidelen);
+            tx.send(ProgressMsg::UpdatePreview {
+                width: sidelen,
+                height: sidelen,
+                data,
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                last_preview_time = std::time::Instant::now();
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                rounds_since_preview = 0;
+            }
         }
     }
 
     Some(row_to_col.into_iter().map(|c| c as usize).collect())
+}
+
+/// Reusable hybrid GPU + multi-core CPU solver session for multi-frame video generation.
+/// Compiles the WGSL compute pipeline and allocates GPU buffers once, then reuses them
+/// (along with the live GPU/CPU auto-balancer ratio) across all frames of the video.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OptimalFastSession {
+    sidelen: u32,
+    gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+    scanner: Option<HybridScanner>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NoopSink;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ProgressSink for NoopSink {
+    fn send(&mut self, _msg: ProgressMsg) {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OptimalFastSession {
+    pub fn new(sidelen: u32, gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>) -> Self {
+        Self {
+            sidelen,
+            gpu_ctx,
+            scanner: None,
+        }
+    }
+
+    pub fn is_using_gpu(&self) -> bool {
+        self.scanner.as_ref().is_some_and(HybridScanner::has_gpu)
+    }
+
+    pub fn solve_frame(
+        &mut self,
+        source_pixels: &[(u8, u8, u8)],
+        target_pixels: &[(u8, u8, u8)],
+        weights: &[i64],
+        proximity_importance: i64,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Vec<usize>> {
+        let prob = ProblemData::new(
+            source_pixels,
+            target_pixels,
+            weights,
+            self.sidelen,
+            proximity_importance,
+        );
+        if let Some(scanner) = self.scanner.as_mut() {
+            scanner.update_problem(&prob);
+        } else {
+            self.scanner = Some(HybridScanner::new(&prob, self.gpu_ctx.clone()));
+        }
+        let scanner = self.scanner.as_mut().unwrap();
+        let mut sink = NoopSink;
+        solve_with_scanner(
+            &prob,
+            source_pixels,
+            self.sidelen,
+            scanner,
+            &mut sink,
+            Some(cancel),
+            false,
+        )
+    }
 }
 
 pub fn process_optimal_fast<S: ProgressSink>(

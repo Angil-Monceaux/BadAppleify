@@ -3,6 +3,10 @@ mod gif_recorder;
 mod gui;
 mod morph_sim;
 mod preset;
+#[cfg(not(target_arch = "wasm32"))]
+mod video;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_gui;
 
 #[cfg(target_arch = "wasm32")]
 pub use crate::app::calculate::worker::worker_entry;
@@ -65,6 +69,8 @@ pub enum GuiMode {
     Transform,
     #[cfg(not(target_arch = "wasm32"))]
     Draw,
+    #[cfg(not(target_arch = "wasm32"))]
+    Video,
 }
 
 use crate::app::{calculate::ProgressMsg, morph_sim::Sim, preset::UnprocessedPreset};

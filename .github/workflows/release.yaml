@@ -26,6 +26,10 @@ jobs:
                       os_tag: macos
                       target: aarch64-apple-darwin
                       ext: ""
+                    - runner: macos-14
+                      os_tag: macos-intel
+                      target: x86_64-apple-darwin
+                      ext: ""
                     - runner: windows-latest
                       os_tag: windows
                       target: x86_64-pc-windows-msvc

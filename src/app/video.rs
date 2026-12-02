@@ -1,0 +1,1069 @@
+use std::fs;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::Instant;
+
+use egui_wgpu::wgpu;
+use image::{RgbImage, imageops};
+use uuid::Uuid;
+
+use crate::app::calculate::optimal_fast::OptimalFastSession;
+use crate::app::calculate::util::CropScale;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoQuality {
+    Low,
+    Medium,
+    High,
+    VeryHigh,
+    Ultra,
+    Custom,
+}
+
+impl VideoQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoQuality::Low => "low (64x64 - fastest)",
+            VideoQuality::Medium => "medium (96x96)",
+            VideoQuality::High => "high (128x128 - recommended)",
+            VideoQuality::VeryHigh => "very high (192x192)",
+            VideoQuality::Ultra => "ultra (256x256 - max detail)",
+            VideoQuality::Custom => "custom",
+        }
+    }
+
+    pub fn sidelen(self) -> Option<u32> {
+        match self {
+            VideoQuality::Low => Some(64),
+            VideoQuality::Medium => Some(96),
+            VideoQuality::High => Some(128),
+            VideoQuality::VeryHigh => Some(192),
+            VideoQuality::Ultra => Some(256),
+            VideoQuality::Custom => None,
+        }
+    }
+
+    pub fn from_sidelen(sidelen: u32) -> Self {
+        match sidelen {
+            64 => VideoQuality::Low,
+            96 => VideoQuality::Medium,
+            128 => VideoQuality::High,
+            192 => VideoQuality::VeryHigh,
+            256 => VideoQuality::Ultra,
+            _ => VideoQuality::Custom,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFraming {
+    Fit,
+    Crop,
+    Stretch,
+}
+
+impl VideoFraming {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoFraming::Fit => "fit (letterbox full video)",
+            VideoFraming::Crop => "fill (square center crop)",
+            VideoFraming::Stretch => "stretch to square",
+        }
+    }
+
+    fn ffmpeg_filter(self, sidelen: u32) -> String {
+        match self {
+            VideoFraming::Fit => format!(
+                "scale={s}:{s}:force_original_aspect_ratio=decrease,pad={s}:{s}:(ow-iw)/2:(oh-ih)/2:black",
+                s = sidelen
+            ),
+            VideoFraming::Crop => format!(
+                "crop=min(iw\\,ih):min(iw\\,ih),scale={s}:{s}:flags=lanczos",
+                s = sidelen
+            ),
+            VideoFraming::Stretch => format!("scale={s}:{s}:flags=lanczos", s = sidelen),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRange {
+    All,
+    Range { start: u32, end: u32 },
+    From { start: u32 },
+}
+
+impl FrameRange {
+    /// Resolves this user-specified range into `(start_1based, end_1based_inclusive)`.
+    pub fn resolve(self, total_frames: Option<u32>) -> Result<(u32, Option<u32>), String> {
+        match self {
+            FrameRange::All => Ok((1, total_frames)),
+            FrameRange::Range { start, end } => {
+                if start == 0 {
+                    return Err("start frame must be at least 1".to_owned());
+                }
+                if end < start {
+                    return Err(format!(
+                        "end frame ({end}) must be >= start frame ({start})"
+                    ));
+                }
+                if let Some(total) = total_frames {
+                    if total > 0 && start > total {
+                        return Err(format!(
+                            "start frame ({start}) exceeds video length (~{total} frames)"
+                        ));
+                    }
+                    let clamped_end = if total > 0 { end.min(total) } else { end };
+                    Ok((start, Some(clamped_end)))
+                } else {
+                    Ok((start, Some(end)))
+                }
+            }
+            FrameRange::From { start } => {
+                if start == 0 {
+                    return Err("start frame must be at least 1".to_owned());
+                }
+                if let Some(total) = total_frames {
+                    if total > 0 && start > total {
+                        return Err(format!(
+                            "start frame ({start}) exceeds video length (~{total} frames)"
+                        ));
+                    }
+                }
+                Ok((start, total_frames))
+            }
+        }
+    }
+
+    pub fn suffix(self) -> String {
+        match self {
+            FrameRange::All => "all".to_owned(),
+            FrameRange::Range { start, end } => format!("{start}-{end}"),
+            FrameRange::From { start } => format!("{start}-end"),
+        }
+    }
+}
+
+/// Parses a frame range string such as `"all"`, `"3-88"`, `"1-120"`, `"42"`, or `"50-"`.
+pub fn parse_frame_range(input: &str) -> Result<FrameRange, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("enter a frame range (e.g. 3-88, 1-120, or all)".to_owned());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "all" || lower == "*" {
+        return Ok(FrameRange::All);
+    }
+
+    let normalized = lower.replace("..=", "-").replace("..", "-");
+    if let Some((lhs, rhs)) = normalized.split_once('-') {
+        let start_str = lhs.trim();
+        let end_str = rhs.trim();
+        let start: u32 = start_str
+            .parse()
+            .map_err(|_| format!("invalid start frame '{start_str}'"))?;
+        if start == 0 {
+            return Err("frame numbers start at 1".to_owned());
+        }
+        if end_str.is_empty() || end_str == "end" || end_str == "all" {
+            return Ok(FrameRange::From { start });
+        }
+        let end: u32 = end_str
+            .parse()
+            .map_err(|_| format!("invalid end frame '{end_str}'"))?;
+        if end < start {
+            return Err(format!(
+                "end frame ({end}) must be >= start frame ({start})"
+            ));
+        }
+        return Ok(FrameRange::Range { start, end });
+    }
+
+    let single: u32 = normalized
+        .parse()
+        .map_err(|_| "use format 'start-end' (e.g. 3-88, 1-120) or 'all'".to_owned())?;
+    if single == 0 {
+        return Err("frame numbers start at 1".to_owned());
+    }
+    Ok(FrameRange::Range {
+        start: single,
+        end: single,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub duration_secs: f64,
+    pub estimated_frames: u32,
+    pub has_audio: bool,
+}
+
+#[derive(Clone)]
+pub struct VideoJobConfig {
+    pub video_path: PathBuf,
+    pub source_image: RgbImage,
+    pub source_crop: CropScale,
+    pub sidelen: u32,
+    pub output_size: u32,
+    pub proximity_importance: i64,
+    pub chain_frames: bool,
+    pub framing: VideoFraming,
+    pub frame_range: FrameRange,
+    pub include_audio: bool,
+}
+
+pub struct GeneratedVideo {
+    pub mp4_path: PathBuf,
+    pub fps: f32,
+    pub source_start_frame: u32,
+    pub preview_sidelen: u32,
+    pub frames: Vec<Vec<u8>>,
+    pub output_size: u32,
+    pub suggested_filename: String,
+    pub used_gpu: bool,
+    pub total_elapsed_secs: f32,
+}
+
+pub enum VideoProgressMsg {
+    Status(String),
+    Probed {
+        path: PathBuf,
+        info: Result<VideoInfo, String>,
+    },
+    FrameSolved {
+        frame_index: u32,
+        total_expected: Option<u32>,
+        source_frame_number: u32,
+        preview_sidelen: u32,
+        preview_rgb: Vec<u8>,
+        using_gpu: bool,
+        avg_ms_per_frame: f32,
+    },
+    Done(GeneratedVideo),
+    Cancelled,
+    Error(String),
+}
+
+pub fn default_obama_image() -> RgbImage {
+    image::load_from_memory(include_bytes!("calculate/target256.png"))
+        .expect("embedded default target256.png")
+        .to_rgb8()
+}
+
+/// Locates `badapple.mp4` in the working directory or near the executable.
+pub fn find_default_video() -> Option<PathBuf> {
+    let names = [
+        "badapple.mp4",
+        "bad_apple.mp4",
+        "BadApple.mp4",
+        "bad apple.mp4",
+    ];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.clone());
+        dirs.push(cwd.join("obamify"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            dirs.push(exe_dir.to_path_buf());
+            dirs.push(exe_dir.join("obamify"));
+            let mut ancestor = exe_dir.parent();
+            for _ in 0..4 {
+                if let Some(a) = ancestor {
+                    dirs.push(a.to_path_buf());
+                    ancestor = a.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn configure_cmd(cmd: &mut Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd;
+}
+
+fn ffmpeg_exe_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    }
+}
+
+fn ffmpeg_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("obamify").join("ffmpeg");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("obamify")
+                .join("ffmpeg");
+        }
+    }
+    std::env::temp_dir().join("obamify_ffmpeg")
+}
+
+fn is_working_ffmpeg(path: &Path) -> bool {
+    let mut cmd = Command::new(path);
+    configure_cmd(&mut cmd);
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub fn find_installed_ffmpeg() -> Option<PathBuf> {
+    let exe_name = ffmpeg_exe_name();
+
+    let cached = ffmpeg_cache_dir().join(exe_name);
+    if cached.is_file() && is_working_ffmpeg(&cached) {
+        return Some(cached);
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join(exe_name);
+            if local.is_file() && is_working_ffmpeg(&local) {
+                return Some(local);
+            }
+        }
+    }
+
+    let path_bin = PathBuf::from(exe_name);
+    if is_working_ffmpeg(&path_bin) {
+        return Some(path_bin);
+    }
+
+    None
+}
+
+fn find_file_recursive(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, filename) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn download_ffmpeg() -> Result<PathBuf, String> {
+    let cache_dir = ffmpeg_cache_dir();
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("failed to create ffmpeg cache dir: {e}"))?;
+
+    let (url, archive_name) = if cfg!(target_os = "windows") {
+        (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            "ffmpeg.zip",
+        )
+    } else if cfg!(target_os = "macos") {
+        ("https://evermeet.cx/ffmpeg/getrelease/zip", "ffmpeg.zip")
+    } else if cfg!(target_arch = "aarch64") {
+        (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+            "ffmpeg.tar.xz",
+        )
+    } else {
+        (
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+            "ffmpeg.tar.xz",
+        )
+    };
+
+    let tmp_dir = cache_dir.join(format!("dl_{}", Uuid::new_v4()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let archive_path = tmp_dir.join(archive_name);
+
+    let curl_bin = if cfg!(target_os = "windows") {
+        "curl.exe"
+    } else {
+        "curl"
+    };
+    let mut dl_cmd = Command::new(curl_bin);
+    configure_cmd(&mut dl_cmd);
+    let dl_out = dl_cmd
+        .args(["-fL", "--retry", "3", "--connect-timeout", "20", "-o"])
+        .arg(&archive_path)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run {curl_bin} to download ffmpeg: {e}"))?;
+
+    if !dl_out.status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&dl_out.stderr);
+        return Err(format!(
+            "failed to download ffmpeg (install ffmpeg on PATH or check internet): {}",
+            stderr.trim()
+        ));
+    }
+
+    let extract_dir = tmp_dir.join("extracted");
+    fs::create_dir_all(&extract_dir).map_err(|e| format!("failed to create extract dir: {e}"))?;
+
+    let tar_bin = if cfg!(target_os = "windows") {
+        "tar.exe"
+    } else {
+        "tar"
+    };
+    let mut extract_cmd = Command::new(tar_bin);
+    configure_cmd(&mut extract_cmd);
+    let extract_out = extract_cmd
+        .arg("-xf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run {tar_bin} to unpack ffmpeg: {e}"))?;
+
+    if !extract_out.status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let stderr = String::from_utf8_lossy(&extract_out.stderr);
+        return Err(format!(
+            "failed to unpack ffmpeg archive: {}",
+            stderr.trim()
+        ));
+    }
+
+    let exe_name = ffmpeg_exe_name();
+    let found = find_file_recursive(&extract_dir, exe_name).ok_or_else(|| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("downloaded archive did not contain {exe_name}")
+    })?;
+
+    let final_path = cache_dir.join(exe_name);
+    fs::copy(&found, &final_path).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        format!("failed to install ffmpeg to {}: {e}", final_path.display())
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&final_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&final_path, perms);
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    if is_working_ffmpeg(&final_path) {
+        Ok(final_path)
+    } else {
+        Err("downloaded ffmpeg binary failed to execute".to_owned())
+    }
+}
+
+pub fn ensure_ffmpeg(status_cb: &mut impl FnMut(&str)) -> Result<PathBuf, String> {
+    if let Some(path) = find_installed_ffmpeg() {
+        return Ok(path);
+    }
+    status_cb("downloading ffmpeg (one-time setup)...");
+    download_ffmpeg()
+}
+
+fn parse_duration_secs(stderr: &str) -> Option<f64> {
+    let idx = stderr.find("Duration:")?;
+    let rest = stderr[idx + "Duration:".len()..].trim_start();
+    let token = rest.split([',', ' ', '\r', '\n']).next()?;
+    let mut parts = token.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let mins: f64 = parts.next()?.parse().ok()?;
+    let secs: f64 = parts.next()?.parse().ok()?;
+    Some(hours * 3600.0 + mins * 60.0 + secs)
+}
+
+fn parse_dimensions(video_line: &str) -> Option<(u32, u32)> {
+    for raw_token in video_line.split([',', ' ', '\t']) {
+        let token = raw_token.trim();
+        if let Some((w_str, h_str)) = token.split_once('x') {
+            if !w_str.is_empty()
+                && !h_str.is_empty()
+                && w_str.chars().all(|c| c.is_ascii_digit())
+                && h_str.chars().all(|c| c.is_ascii_digit())
+            {
+                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                    if w >= 16 && h >= 16 {
+                        return Some((w, h));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_fps_from_line(video_line: &str) -> Option<f32> {
+    for tag in [" fps", " tbr"] {
+        if let Some(pos) = video_line.find(tag) {
+            let before = video_line[..pos].trim_end();
+            if let Some(num_str) = before.rsplit([',', ' ']).next() {
+                if let Ok(v) = num_str.parse::<f32>() {
+                    if v > 0.1 && v < 1000.0 {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_ffmpeg_probe_stderr(stderr: &str) -> Result<VideoInfo, String> {
+    let duration_secs = parse_duration_secs(stderr).unwrap_or(0.0);
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 30.0f32;
+    let mut found_video = false;
+    let mut has_audio = false;
+
+    for line in stderr.lines() {
+        if line.contains("Stream #") && line.contains("Video:") && !found_video {
+            found_video = true;
+            if let Some((w, h)) = parse_dimensions(line) {
+                width = w;
+                height = h;
+            }
+            if let Some(parsed_fps) = parse_fps_from_line(line) {
+                fps = parsed_fps;
+            }
+        } else if line.contains("Stream #") && line.contains("Audio:") {
+            has_audio = true;
+        }
+    }
+
+    if !found_video {
+        return Err("no video stream found in file".to_owned());
+    }
+
+    let estimated_frames = if duration_secs > 0.0 {
+        (duration_secs * fps as f64).round().max(1.0) as u32
+    } else {
+        0
+    };
+
+    Ok(VideoInfo {
+        width,
+        height,
+        fps,
+        duration_secs,
+        estimated_frames,
+        has_audio,
+    })
+}
+
+pub fn probe_video(ffmpeg_path: &Path, video_path: &Path) -> Result<VideoInfo, String> {
+    let mut cmd = Command::new(ffmpeg_path);
+    configure_cmd(&mut cmd);
+    let output = cmd
+        .args(["-hide_banner", "-i"])
+        .arg(video_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_ffmpeg_probe_stderr(&stderr)
+}
+
+pub fn spawn_probe_video(video_path: PathBuf, tx: mpsc::Sender<VideoProgressMsg>) {
+    std::thread::spawn(move || {
+        let info = (|| -> Result<VideoInfo, String> {
+            let ffmpeg = find_installed_ffmpeg().ok_or_else(|| {
+                "ffmpeg will download automatically when you click generate".to_owned()
+            })?;
+            probe_video(&ffmpeg, &video_path)
+        })();
+        let _ = tx.send(VideoProgressMsg::Probed {
+            path: video_path,
+            info,
+        });
+    });
+}
+
+fn spawn_stderr_drain(
+    stderr: Option<std::process::ChildStderr>,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        const MAX_CAPTURE: usize = 64 * 1024;
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if collected.len() < MAX_CAPTURE {
+                let take = (MAX_CAPTURE - collected.len()).min(n);
+                collected.extend_from_slice(&chunk[..take]);
+            }
+        }
+        String::from_utf8_lossy(&collected).into_owned()
+    })
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let n = reader.read(&mut buf[offset..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        offset += n;
+    }
+    Ok(true)
+}
+
+fn make_preview_frame(rgb: &[u8], sidelen: u32, preview_sidelen: u32) -> Vec<u8> {
+    if sidelen == preview_sidelen {
+        return rgb.to_vec();
+    }
+    let img = RgbImage::from_raw(sidelen, sidelen, rgb.to_vec()).expect("valid rgb frame");
+    imageops::resize(
+        &img,
+        preview_sidelen,
+        preview_sidelen,
+        imageops::FilterType::Nearest,
+    )
+    .into_raw()
+}
+
+pub fn spawn_video_generation(
+    config: VideoJobConfig,
+    tx: mpsc::Sender<VideoProgressMsg>,
+    cancel: Arc<AtomicBool>,
+    gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+) {
+    std::thread::spawn(move || {
+        if let Err(err) = run_video_generation(config, &tx, &cancel, gpu_ctx) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(VideoProgressMsg::Cancelled);
+            } else {
+                let _ = tx.send(VideoProgressMsg::Error(err));
+            }
+        }
+    });
+}
+
+fn run_video_generation(
+    config: VideoJobConfig,
+    tx: &mpsc::Sender<VideoProgressMsg>,
+    cancel: &Arc<AtomicBool>,
+    gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+) -> Result<(), String> {
+    let started = Instant::now();
+    if !config.video_path.is_file() {
+        return Err(format!(
+            "video file not found: {}",
+            config.video_path.display()
+        ));
+    }
+
+    let ffmpeg = ensure_ffmpeg(&mut |msg| {
+        let _ = tx.send(VideoProgressMsg::Status(msg.to_owned()));
+    })?;
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(VideoProgressMsg::Cancelled);
+        return Ok(());
+    }
+
+    let _ = tx.send(VideoProgressMsg::Status("probing video...".to_owned()));
+    let info = probe_video(&ffmpeg, &config.video_path)?;
+    let _ = tx.send(VideoProgressMsg::Probed {
+        path: config.video_path.clone(),
+        info: Ok(info.clone()),
+    });
+
+    let total_hint = (info.estimated_frames > 0).then_some(info.estimated_frames);
+    let (start_1based, end_1based) = config.frame_range.resolve(total_hint)?;
+    let expected_count = end_1based.map(|e| e.saturating_sub(start_1based) + 1);
+
+    let sidelen = config.sidelen.clamp(32, 256);
+    let n_pixels = (sidelen * sidelen) as usize;
+    let frame_bytes = n_pixels * 3;
+    let output_size = config.output_size.max(sidelen);
+    let output_size = if output_size % 2 == 0 {
+        output_size
+    } else {
+        output_size + 1
+    };
+
+    // Prepare source pixels from user's input image
+    let cropped_source = config.source_crop.apply(&config.source_image, sidelen);
+    let mut current_source_pixels: Vec<(u8, u8, u8)> = cropped_source
+        .pixels()
+        .map(|p| (p[0], p[1], p[2]))
+        .collect();
+    let weights = vec![255i64; n_pixels];
+    let scaled_prox = (config.proximity_importance as f32 / (sidelen as f32 / 128.0)) as i64;
+
+    // Build decoder filter chain
+    let framing_vf = config.framing.ffmpeg_filter(sidelen);
+    let vf = match (start_1based, end_1based) {
+        (1, None) => framing_vf,
+        (s, None) => format!(
+            "trim=start_frame={},setpts=PTS-STARTPTS,{}",
+            s - 1,
+            framing_vf
+        ),
+        (s, Some(e)) => format!(
+            "trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS,{}",
+            s - 1,
+            e,
+            framing_vf
+        ),
+    };
+
+    let mut dec_cmd = Command::new(&ffmpeg);
+    configure_cmd(&mut dec_cmd);
+    dec_cmd
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&config.video_path)
+        .args(["-map", "0:v:0", "-vf", &vf]);
+    if let Some(count) = expected_count {
+        dec_cmd.args(["-frames:v", &count.to_string()]);
+    }
+    dec_cmd
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut decoder = dec_cmd
+        .spawn()
+        .map_err(|e| format!("failed to start video decoder: {e}"))?;
+    let dec_stderr_handle = spawn_stderr_drain(decoder.stderr.take());
+    let dec_stdout = decoder
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture decoder stdout".to_owned())?;
+    let mut dec_reader = BufReader::with_capacity(frame_bytes * 2, dec_stdout);
+
+    // Prepare output MP4 temp path
+    let out_dir = std::env::temp_dir().join("obamify_videos");
+    fs::create_dir_all(&out_dir).map_err(|e| format!("failed to create output dir: {e}"))?;
+    let mp4_path = out_dir.join(format!("obamify_video_{}.mp4", Uuid::new_v4()));
+
+    let fps_str = format!("{:.4}", info.fps.max(1.0));
+    let size_str = format!("{sidelen}x{sidelen}");
+    let out_scale = format!("scale={output_size}:{output_size}:flags=neighbor");
+    let use_audio = config.include_audio && info.has_audio;
+
+    let mut enc_cmd = Command::new(&ffmpeg);
+    configure_cmd(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        &size_str,
+        "-framerate",
+        &fps_str,
+        "-i",
+        "pipe:0",
+    ]);
+
+    if use_audio {
+        let start_secs = (start_1based.saturating_sub(1) as f64) / (info.fps.max(1.0) as f64);
+        enc_cmd
+            .args(["-ss", &format!("{start_secs:.6}"), "-i"])
+            .arg(&config.video_path)
+            .args(["-map", "0:v:0", "-map", "1:a:0?"]);
+    } else {
+        enc_cmd.args(["-map", "0:v:0"]);
+    }
+
+    enc_cmd.args([
+        "-vf", &out_scale, "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt",
+        "yuv420p",
+    ]);
+
+    if use_audio {
+        enc_cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+    }
+
+    enc_cmd
+        .args(["-movflags", "+faststart"])
+        .arg(&mp4_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut encoder = enc_cmd
+        .spawn()
+        .map_err(|e| format!("failed to start MP4 encoder: {e}"))?;
+    let enc_stderr_handle = spawn_stderr_drain(encoder.stderr.take());
+    let enc_stdin = encoder
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to capture encoder stdin".to_owned())?;
+    let mut enc_writer = BufWriter::with_capacity(frame_bytes * 2, enc_stdin);
+
+    let mut session = OptimalFastSession::new(sidelen, gpu_ctx);
+
+    // Keep in-app playback RAM reasonable even for full 6,500+ frame videos at high resolution
+    let preview_sidelen = if expected_count.unwrap_or(1000) > 600 && sidelen > 128 {
+        128
+    } else {
+        sidelen
+    };
+
+    let mut raw_target_buf = vec![0u8; frame_bytes];
+    let mut target_pixels = vec![(0u8, 0u8, 0u8); n_pixels];
+    let mut solved_rgb = vec![0u8; frame_bytes];
+    let mut playback_frames: Vec<Vec<u8>> =
+        Vec::with_capacity(expected_count.unwrap_or(120).min(2048) as usize);
+
+    let solve_start = Instant::now();
+    let mut frame_idx: u32 = 0;
+
+    let _ = tx.send(VideoProgressMsg::Status(
+        "solving frames (optimal GPU + CPU)...".to_owned(),
+    ));
+
+    while read_exact_or_eof(&mut dec_reader, &mut raw_target_buf)
+        .map_err(|e| format!("error reading decoded video frame: {e}"))?
+    {
+        if cancel.load(Ordering::Relaxed) {
+            drop(enc_writer);
+            let _ = decoder.kill();
+            let _ = encoder.kill();
+            let _ = decoder.wait();
+            let _ = encoder.wait();
+            let _ = fs::remove_file(&mp4_path);
+            let _ = tx.send(VideoProgressMsg::Cancelled);
+            return Ok(());
+        }
+
+        for (dst, chunk) in target_pixels.iter_mut().zip(raw_target_buf.chunks_exact(3)) {
+            *dst = (chunk[0], chunk[1], chunk[2]);
+        }
+
+        let Some(assignments) = session.solve_frame(
+            &current_source_pixels,
+            &target_pixels,
+            &weights,
+            scaled_prox,
+            cancel,
+        ) else {
+            drop(enc_writer);
+            let _ = decoder.kill();
+            let _ = encoder.kill();
+            let _ = decoder.wait();
+            let _ = encoder.wait();
+            let _ = fs::remove_file(&mp4_path);
+            let _ = tx.send(VideoProgressMsg::Cancelled);
+            return Ok(());
+        };
+
+        let mut next_source_pixels = if config.chain_frames {
+            Vec::with_capacity(n_pixels)
+        } else {
+            Vec::new()
+        };
+
+        for (target_idx, &source_idx) in assignments.iter().enumerate() {
+            let (r, g, b) = current_source_pixels[source_idx];
+            let base = target_idx * 3;
+            solved_rgb[base] = r;
+            solved_rgb[base + 1] = g;
+            solved_rgb[base + 2] = b;
+            if config.chain_frames {
+                next_source_pixels.push((r, g, b));
+            }
+        }
+
+        if config.chain_frames {
+            current_source_pixels = next_source_pixels;
+        }
+
+        enc_writer
+            .write_all(&solved_rgb)
+            .map_err(|e| format!("error writing frame to MP4 encoder: {e}"))?;
+
+        let preview_rgb = make_preview_frame(&solved_rgb, sidelen, preview_sidelen);
+        playback_frames.push(preview_rgb.clone());
+
+        frame_idx += 1;
+        let avg_ms = solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
+        let _ = tx.send(VideoProgressMsg::FrameSolved {
+            frame_index: frame_idx,
+            total_expected: expected_count,
+            source_frame_number: start_1based + frame_idx - 1,
+            preview_sidelen,
+            preview_rgb,
+            using_gpu: session.is_using_gpu(),
+            avg_ms_per_frame: avg_ms,
+        });
+    }
+
+    let _ = tx.send(VideoProgressMsg::Status("finalizing mp4...".to_owned()));
+
+    enc_writer
+        .flush()
+        .map_err(|e| format!("failed to flush encoder: {e}"))?;
+    drop(enc_writer);
+
+    let _ = decoder.wait();
+    let enc_status = encoder
+        .wait()
+        .map_err(|e| format!("encoder wait failed: {e}"))?;
+    let dec_err = dec_stderr_handle.join().unwrap_or_default();
+    let enc_err = enc_stderr_handle.join().unwrap_or_default();
+
+    if frame_idx == 0 {
+        let _ = fs::remove_file(&mp4_path);
+        return Err(format!(
+            "no frames were decoded for range {} ({})",
+            config.frame_range.suffix(),
+            dec_err.trim()
+        ));
+    }
+
+    if !enc_status.success() {
+        let _ = fs::remove_file(&mp4_path);
+        return Err(format!("MP4 encoding failed: {}", enc_err.trim()));
+    }
+
+    let stem = config
+        .video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let suggested_filename = format!(
+        "obamified_{}_{}_{}px.mp4",
+        stem,
+        config.frame_range.suffix(),
+        sidelen
+    );
+
+    let _ = tx.send(VideoProgressMsg::Done(GeneratedVideo {
+        mp4_path,
+        fps: info.fps.max(1.0),
+        source_start_frame: start_1based,
+        preview_sidelen,
+        frames: playback_frames,
+        output_size,
+        suggested_filename,
+        used_gpu: session.is_using_gpu(),
+        total_elapsed_secs: started.elapsed().as_secs_f32(),
+    }));
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_frame_range_variants() {
+        assert_eq!(parse_frame_range("all").unwrap(), FrameRange::All);
+        assert_eq!(parse_frame_range("  ALL  ").unwrap(), FrameRange::All);
+        assert_eq!(parse_frame_range("*").unwrap(), FrameRange::All);
+        assert_eq!(
+            parse_frame_range("3-88").unwrap(),
+            FrameRange::Range { start: 3, end: 88 }
+        );
+        assert_eq!(
+            parse_frame_range(" 1 - 120 ").unwrap(),
+            FrameRange::Range { start: 1, end: 120 }
+        );
+        assert_eq!(
+            parse_frame_range("10..=25").unwrap(),
+            FrameRange::Range { start: 10, end: 25 }
+        );
+        assert_eq!(
+            parse_frame_range("42").unwrap(),
+            FrameRange::Range { start: 42, end: 42 }
+        );
+        assert_eq!(
+            parse_frame_range("50-").unwrap(),
+            FrameRange::From { start: 50 }
+        );
+        assert!(parse_frame_range("0-10").is_err());
+        assert!(parse_frame_range("20-10").is_err());
+        assert!(parse_frame_range("").is_err());
+        assert!(parse_frame_range("abc").is_err());
+    }
+
+    #[test]
+    fn test_parse_ffmpeg_probe_stderr() {
+        let sample = r#"
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
+  Duration: 00:03:52.13, start: 0.000000, bitrate: 1146 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1444x1080 [SAR 1:1 DAR 361:270], 1012 kb/s, 30 fps, 30 tbr, 15360 tbn (default)
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 128 kb/s (default)
+"#;
+        let info = parse_ffmpeg_probe_stderr(sample).unwrap();
+        assert_eq!(info.width, 1444);
+        assert_eq!(info.height, 1080);
+        assert!((info.fps - 30.0).abs() < 0.01);
+        assert!((info.duration_secs - 232.13).abs() < 0.01);
+        assert_eq!(info.estimated_frames, 6964);
+        assert!(info.has_audio);
+    }
+}

@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::DRAWING_ALPHA;
+#[cfg(not(target_arch = "wasm32"))]
+use super::video_gui::VideoModeState;
 
 use super::GuiMode;
 use super::ObamifyApp;
@@ -42,6 +44,8 @@ pub(crate) struct GuiState {
     pub last_mouse_pos: Option<(f32, f32)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub drawing_color: [f32; 4],
+    #[cfg(not(target_arch = "wasm32"))]
+    pub video: VideoModeState,
     mode: GuiMode,
     pub animate: bool,
     //pub fps_text: String,
@@ -77,6 +81,8 @@ impl GuiState {
             last_mouse_pos: None,
             #[cfg(not(target_arch = "wasm32"))]
             drawing_color: [0.0, 0.0, 0.0, DRAWING_ALPHA],
+            #[cfg(not(target_arch = "wasm32"))]
+            video: VideoModeState::default(),
             //currently_processing: None,
             //current_settings: GenerationSettings::default(),
             configuring_generation: None,
@@ -168,8 +174,15 @@ impl App for ObamifyApp {
         #[cfg(target_arch = "wasm32")]
         self.ensure_worker(ctx);
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_video_mode = matches!(self.gui.mode, GuiMode::Video);
+        #[cfg(target_arch = "wasm32")]
+        let is_video_mode = false;
+
         // Run GPU pipeline
-        if let Some(img) = &self.preview_image {
+        if is_video_mode {
+            // Video mode renders directly via its own egui texture and GPU+CPU solver session
+        } else if let Some(img) = &self.preview_image {
             // show image
             let img = if img.width() != self.size.0 || img.height() != self.size.1 {
                 &image::imageops::resize(
@@ -287,6 +300,14 @@ impl App for ObamifyApp {
                 },
                 |ui| {
                     match self.gui.mode {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        GuiMode::Video => {
+                            if self.gui.video.show_top_bar(ui) {
+                                self.gui.video.leave_mode();
+                                self.gui.mode = GuiMode::Transform;
+                            }
+                        }
+
                         #[cfg(not(target_arch = "wasm32"))]
                         GuiMode::Draw => {
                             if ui.button("reset").clicked() {
@@ -551,6 +572,29 @@ impl App for ObamifyApp {
                                         .unwrap()
                                         .alert_with_message(
                                             "drawing mode not available on the web version :(",
+                                        )
+                                        .ok();
+                                }
+                            }
+
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("🎬")))
+                                .on_hover_text("video mode")
+                                .clicked()
+                            {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    self.gui.mode = GuiMode::Video;
+                                    self.gui.animate = false;
+                                    self.gui.video.enter_mode();
+                                }
+
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    web_sys::window()
+                                        .unwrap()
+                                        .alert_with_message(
+                                            "video mode not available on the web version :(",
                                         )
                                         .ok();
                                 }
@@ -1000,6 +1044,35 @@ impl App for ObamifyApp {
                 self.gui.hide_error();
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(self.gui.mode, GuiMode::Video) {
+            self.gui
+                .video
+                .show_workspace(ctx, Some((rs.device.clone(), rs.queue.clone())));
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new())
+                .show(ctx, |ui| {
+                    ui.with_layout(
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            if let Some(id) = self.egui_tex_id {
+                                let full = ui.available_size();
+                                let aspect = self.size.0 as f32 / self.size.1 as f32;
+                                let desired = full.x.min(full.y) * egui::vec2(1.0, aspect);
+                                ui.add(egui::Image::new((id, desired)).maintain_aspect_ratio(true));
+
+                                if matches!(self.gui.mode, GuiMode::Draw) {
+                                    self.handle_drawing(ctx, device, &rs.queue, ui, aspect);
+                                }
+                            } else {
+                                ui.colored_label(Color32::LIGHT_RED, "Texture not ready");
+                            }
+                        },
+                    );
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
         egui::CentralPanel::default()
             .frame(egui::Frame::new())
             .show(ctx, |ui| {
@@ -1011,11 +1084,6 @@ impl App for ObamifyApp {
                             let aspect = self.size.0 as f32 / self.size.1 as f32;
                             let desired = full.x.min(full.y) * egui::vec2(1.0, aspect);
                             ui.add(egui::Image::new((id, desired)).maintain_aspect_ratio(true));
-
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if matches!(self.gui.mode, GuiMode::Draw) {
-                                self.handle_drawing(ctx, device, &rs.queue, ui, aspect);
-                            }
                         } else {
                             ui.colored_label(Color32::LIGHT_RED, "Texture not ready");
                         }
