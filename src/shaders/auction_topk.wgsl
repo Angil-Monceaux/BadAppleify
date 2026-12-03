@@ -55,12 +55,11 @@ const K_TOP: u32 = 12u;
 const TOP_M: u32 = 13u;
 const INF_U32: u32 = 0xFFFFFFFFu;
 
-// Total shared memory: ~6.2 KB (well under 16 KB, enables high SM occupancy!)
+// Total shared memory: ~5.1 KB (well under 16 KB, enables high SM/EU occupancy on NVIDIA/AMD/Intel Metal!)
 var<workgroup> sh_col: array<u32, 256>;
 var<workgroup> sh_lo: array<u32, 256>;
 var<workgroup> sh_hi: array<u32, 256>;
 
-var<workgroup> red_idx: array<u32, 256>;
 var<workgroup> red_lo: array<u32, 256>;
 var<workgroup> red_hi: array<u32, 256>;
 
@@ -375,44 +374,43 @@ fn main(
     }
     workgroupBarrier();
 
-    // Phase C2: Extract Top-13 winners from the 256 thread winners via 13 fast parallel argmin passes.
-    for (var m = 0u; m < TOP_M; m = m + 1u) {
-        red_idx[tid] = tid;
-        red_lo[tid] = sh_lo[tid];
-        red_hi[tid] = sh_hi[tid];
-        workgroupBarrier();
-
-        for (var s = 128u; s > 0u; s = s >> 1u) {
-            if (tid < s) {
-                let va = vec2<u32>(red_lo[tid], red_hi[tid]);
-                let vb = vec2<u32>(red_lo[tid + s], red_hi[tid + s]);
-                if (lt_u64(vb, va)) {
-                    red_lo[tid] = vb.x;
-                    red_hi[tid] = vb.y;
-                    red_idx[tid] = red_idx[tid + s];
+    // Phase C2: Sort the 256 thread winners in ascending order via a 36-barrier Bitonic Sort
+    // (3.6x fewer workgroup barriers than 13 sequential 256-wide argmin reductions, 100% standard WGSL).
+    for (var k = 2u; k <= WG_SIZE; k = k << 1u) {
+        for (var j = k >> 1u; j > 0u; j = j >> 1u) {
+            let ixj = tid ^ j;
+            if (ixj > tid) {
+                let ascending = (tid & k) == 0u;
+                let va = vec2<u32>(sh_lo[tid], sh_hi[tid]);
+                let vb = vec2<u32>(sh_lo[ixj], sh_hi[ixj]);
+                let do_swap = select(lt_u64(va, vb), lt_u64(vb, va), ascending);
+                if (do_swap) {
+                    let tc = sh_col[tid];
+                    sh_col[tid] = sh_col[ixj];
+                    sh_col[ixj] = tc;
+                    sh_lo[tid] = vb.x;
+                    sh_hi[tid] = vb.y;
+                    sh_lo[ixj] = va.x;
+                    sh_hi[ixj] = va.y;
                 }
             }
             workgroupBarrier();
         }
+    }
 
-        if (tid == 0u) {
-            let win_t = red_idx[0];
-            let win_val = vec2<u32>(red_lo[0], red_hi[0]);
-            if (m < K_TOP) {
-                out_topk[batch_idx].cols[m] = sh_col[win_t];
-                out_topk[batch_idx].val_lo[m] = win_val.x;
-                out_topk[batch_idx].val_hi[m] = win_val.y;
-                // Mark winner consumed so next pass finds next smallest
-                sh_lo[win_t] = INF_U32;
-                sh_hi[win_t] = INF_U32;
-            } else {
-                // Exact lower bound B_i = min(13th winner, min_t(b1_val[t]), phase_a_prune_bound)
-                var bound = min_u64(win_val, vec2<u32>(sh_min_b1_lo, sh_min_b1_hi));
-                bound = min_u64(bound, vec2<u32>(sh_prune_lo, sh_prune_hi));
-                out_topk[batch_idx].val_lo[K_TOP] = bound.x;
-                out_topk[batch_idx].val_hi[K_TOP] = bound.y;
-            }
-        }
-        workgroupBarrier();
+    // Coalesced parallel write of Top-12 winners + exact lower bound B_i
+    if (tid < K_TOP) {
+        out_topk[batch_idx].cols[tid] = sh_col[tid];
+        out_topk[batch_idx].val_lo[tid] = sh_lo[tid];
+        out_topk[batch_idx].val_hi[tid] = sh_hi[tid];
+    } else if (tid == K_TOP) {
+        // Exact lower bound B_i = min(13th winner, min_t(b1_val[t]), phase_a_prune_bound)
+        var bound = min_u64(
+            vec2<u32>(sh_lo[K_TOP], sh_hi[K_TOP]),
+            vec2<u32>(sh_min_b1_lo, sh_min_b1_hi),
+        );
+        bound = min_u64(bound, vec2<u32>(sh_prune_lo, sh_prune_hi));
+        out_topk[batch_idx].val_lo[K_TOP] = bound.x;
+        out_topk[batch_idx].val_hi[K_TOP] = bound.y;
     }
 }

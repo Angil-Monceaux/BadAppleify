@@ -45,6 +45,7 @@ pub(crate) struct VideoModeState {
     frame_range_text: String,
     proximity_importance: i64,
     chain_frames: bool,
+    bad_apple_mode: bool,
     include_audio: bool,
 
     // Worker communication & progress
@@ -95,6 +96,7 @@ impl Default for VideoModeState {
             frame_range_text: "45-165".to_owned(),
             proximity_importance: 2,
             chain_frames: false,
+            bad_apple_mode: true,
             include_audio: true,
             tx,
             rx,
@@ -312,7 +314,7 @@ impl VideoModeState {
         let src_mp4 = video_out.mp4_path.clone();
 
         if let Some(dest) = rfd::FileDialog::new()
-            .set_title("save obamified video")
+            .set_title("save BadAppleified video")
             .add_filter("MP4 video", &["mp4"])
             .set_file_name(&suggested)
             .save_file()
@@ -362,6 +364,7 @@ impl VideoModeState {
             proximity_importance: self.proximity_importance,
             solver_mode: self.solver_mode,
             chain_frames: self.chain_frames,
+            bad_apple_mode: self.bad_apple_mode,
             framing: self.framing,
             frame_range,
             include_audio: self.include_audio,
@@ -374,7 +377,7 @@ impl VideoModeState {
     pub fn show_top_bar(&mut self, ui: &mut egui::Ui) -> VideoTopBarAction {
         let mut action = VideoTopBarAction::None;
 
-        ui.label(egui::RichText::new("🎬 obamify video").strong());
+        ui.label(egui::RichText::new("🎬 BadAppleify video").strong());
         ui.separator();
 
         let controls_label = if self.show_controls {
@@ -764,17 +767,38 @@ impl VideoModeState {
                     }
                 });
 
+            ui.checkbox(&mut self.bad_apple_mode, "bad apple mode (brightness only)")
+                .on_hover_text(
+                    "for black & white videos like Bad Apple: matches pixels by perceived brightness instead of RGB color while preserving your input image's full colors. At proximity = 0, solves instantaneously via exact 1D optimal transport!",
+                );
+            if self.bad_apple_mode {
+                if self.proximity_importance == 0 {
+                    ui.small("brightness-only: instant exact 1D optimal transport");
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small("brightness-only (uncheck for color videos) ·");
+                        if ui
+                            .small_button("instant (prox=0)")
+                            .on_hover_text("set proximity importance to 0 for <3 ms/frame exact brightness matching")
+                            .clicked()
+                        {
+                            self.proximity_importance = 0;
+                        }
+                    });
+                }
+            }
+
             ui.add(
                 egui::Slider::new(&mut self.proximity_importance, 0..=50)
                     .text("proximity importance"),
             )
             .on_hover_text(
-                "0 = purest color match per frame; higher = pixels stay closer to previous positions",
+                "0 = purest brightness/color match per frame (instant in bad apple mode!); higher = pixels stay closer to previous positions",
             );
 
             ui.checkbox(&mut self.chain_frames, "smooth frame-to-frame flow")
                 .on_hover_text(
-                    "rearranges each frame from the previous frame's pixel layout (still exact pixels of the input image)",
+                    "rearranges each frame from the previous frame's pixel layout (still exact pixels of the input image; runs frames sequentially)",
                 );
             ui.checkbox(&mut self.include_audio, "include original audio");
         });

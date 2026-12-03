@@ -1,11 +1,11 @@
 const params = new URLSearchParams(self.location.search)
-const scriptName = params.get("script") || "./obamify.js"
+const scriptName = params.get("script") || "./badappleify.js"
 
 try {
-  const obamifyModule = await import(scriptName)
+  const badAppleifyModule = await import(scriptName)
   const wasmName = scriptName.replace(".js", "_bg.wasm")
 
-  await obamifyModule.default(wasmName)
+  await badAppleifyModule.default(wasmName)
 } catch (e) {
   console.error("worker failed to initialize:", e)
   throw e

@@ -16,11 +16,11 @@ permissions:
     contents: write
 
 env:
-    BIN_NAME: obamify
+    BIN_NAME: badappleify
     # Human-facing display name for the app
-    APP_DISPLAY_NAME: obamify
+    APP_DISPLAY_NAME: BadAppleify
     # Reverse-DNS bundle identifier
-    APP_BUNDLE_ID: com.obamify
+    APP_BUNDLE_ID: com.badappleify
 
 jobs:
     build:
@@ -160,7 +160,7 @@ jobs:
                   #!/bin/sh
                   HERE="$(dirname "$(readlink -f "$0")")"
                   export PATH="$HERE/usr/bin:$PATH"
-                  exec "${HERE}/usr/bin/obamify" "$@"
+                  exec "${HERE}/usr/bin/badappleify" "$@"
                   APPRUN
                   chmod +x dist/AppDir/AppRun
 

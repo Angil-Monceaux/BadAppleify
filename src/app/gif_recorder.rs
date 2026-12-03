@@ -4,7 +4,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use color_quant::NeuQuant;
 
-use crate::{ObamifyApp, app::SeedColor};
+use crate::{BadAppleifyApp, app::SeedColor};
 
 pub const GIF_FRAMERATE: u32 = 15;
 pub const GIF_RESOLUTION: u32 = 400;
@@ -243,14 +243,14 @@ impl GifRecorder {
 
     pub(crate) fn get_name(&self, name: String, reverse: bool) -> String {
         if reverse {
-            format!("unobamify_{}", name)
+            format!("unBadAppleify_{}", name)
         } else {
-            format!("obamify_{}", name)
+            format!("BadAppleify_{}", name)
         }
     }
 }
 
-impl ObamifyApp {
+impl BadAppleifyApp {
     pub fn get_color_image_data(
         &mut self,
         device: &wgpu::Device,

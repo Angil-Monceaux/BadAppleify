@@ -1,19 +1,22 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 use image::{RgbImage, imageops};
 use uuid::Uuid;
 
-use crate::app::calculate::optimal_fast::{OptimalFastSession, VideoSolverMode};
+use crate::app::calculate::optimal_fast::{
+    OptimalFastSession, SharedGpuEngine, VideoSolverMode, rgb_to_luma_u8,
+};
 use crate::app::calculate::util::CropScale;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,6 +266,7 @@ pub struct VideoJobConfig {
     pub proximity_importance: i64,
     pub solver_mode: VideoSolverMode,
     pub chain_frames: bool,
+    pub bad_apple_mode: bool,
     pub framing: VideoFraming,
     pub frame_range: FrameRange,
     pub include_audio: bool,
@@ -321,12 +325,14 @@ pub fn find_default_video() -> Option<PathBuf> {
 
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd.clone());
-        dirs.push(cwd.join("obamify"));
+        dirs.push(cwd.join("BadAppleify"));
+        dirs.push(cwd.join("badappleify"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             dirs.push(exe_dir.to_path_buf());
-            dirs.push(exe_dir.join("obamify"));
+            dirs.push(exe_dir.join("BadAppleify"));
+            dirs.push(exe_dir.join("badappleify"));
             let mut ancestor = exe_dir.parent();
             for _ in 0..4 {
                 if let Some(a) = ancestor {
@@ -372,7 +378,7 @@ fn ffmpeg_cache_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            return PathBuf::from(local).join("obamify").join("ffmpeg");
+            return PathBuf::from(local).join("BadAppleify").join("ffmpeg");
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -380,11 +386,11 @@ fn ffmpeg_cache_dir() -> PathBuf {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
                 .join(".cache")
-                .join("obamify")
+                .join("badappleify")
                 .join("ffmpeg");
         }
     }
-    std::env::temp_dir().join("obamify_ffmpeg")
+    std::env::temp_dir().join("badappleify_ffmpeg")
 }
 
 fn is_working_ffmpeg(path: &Path) -> bool {
@@ -923,9 +929,9 @@ fn run_video_generation(
     let mut dec_reader = BufReader::with_capacity(frame_bytes * 2, dec_stdout);
 
     // Prepare output MP4 temp path
-    let out_dir = std::env::temp_dir().join("obamify_videos");
+    let out_dir = std::env::temp_dir().join("badappleify_videos");
     fs::create_dir_all(&out_dir).map_err(|e| format!("failed to create output dir: {e}"))?;
-    let mp4_path = out_dir.join(format!("obamify_video_{}.mp4", Uuid::new_v4()));
+    let mp4_path = out_dir.join(format!("badappleify_video_{}.mp4", Uuid::new_v4()));
 
     let fps_str = format!("{:.4}", info.fps.max(1.0));
     let size_str = format!("{grid_w}x{grid_h}");
@@ -987,8 +993,6 @@ fn run_video_generation(
         .ok_or_else(|| "failed to capture encoder stdin".to_owned())?;
     let mut enc_writer = BufWriter::with_capacity(frame_bytes * 2, enc_stdin);
 
-    let mut session = OptimalFastSession::new(grid_w, grid_h, gpu_ctx);
-
     // Keep in-app playback RAM reasonable even for full 6,500+ frame videos at high resolution
     let (preview_w, preview_h) = if expected_count.unwrap_or(1000) > 600 && grid_w.max(grid_h) > 128
     {
@@ -997,105 +1001,490 @@ fn run_video_generation(
         (grid_w, grid_h)
     };
 
-    let mut raw_target_buf = vec![0u8; frame_bytes];
-    let mut target_pixels = vec![(0u8, 0u8, 0u8); n_pixels];
-    let mut solved_rgb = vec![0u8; frame_bytes];
     let mut playback_frames: Vec<Vec<u8>> =
         Vec::with_capacity(expected_count.unwrap_or(120).min(2048) as usize);
 
     let solve_start = Instant::now();
     let mut frame_idx: u32 = 0;
 
-    let _ = tx.send(VideoProgressMsg::Status(format!(
-        "solving {grid_w}x{grid_h} frames ({})...",
+    let needs_gpu_solver = !(config.bad_apple_mode && scaled_prox <= 0);
+    let shared_gpu_src: Vec<(u8, u8, u8)> = if config.bad_apple_mode {
+        current_source_pixels
+            .iter()
+            .map(|&(r, g, b)| {
+                let l = rgb_to_luma_u8(r, g, b);
+                (l, l, l)
+            })
+            .collect()
+    } else {
+        current_source_pixels.clone()
+    };
+
+    let shared_gpu = if needs_gpu_solver {
+        SharedGpuEngine::try_new(
+            grid_w,
+            grid_h,
+            if config.chain_frames {
+                None
+            } else {
+                Some(&shared_gpu_src)
+            },
+            gpu_ctx,
+        )
+    } else {
+        None
+    };
+    let used_gpu = shared_gpu.is_some();
+
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let worker_count = if config.chain_frames {
+        1
+    } else if !needs_gpu_solver {
+        cpu_threads.clamp(2, 8)
+    } else if let Some(gpu) = &shared_gpu {
+        gpu.recommended_worker_count()
+    } else {
+        (cpu_threads / 2).clamp(2, 6)
+    }
+    .min(expected_count.unwrap_or(u32::MAX).max(1) as usize)
+    .max(1);
+
+    let mode_tag = if config.bad_apple_mode {
+        if scaled_prox <= 0 {
+            "bad apple mode — exact 1D brightness sort"
+        } else {
+            "bad apple mode — brightness GPU + CPU"
+        }
+    } else {
         config.solver_mode.label()
+    };
+    let _ = tx.send(VideoProgressMsg::Status(format!(
+        "solving {grid_w}x{grid_h} frames ({mode_tag}, {worker_count}x workers)...",
     )));
 
-    while read_exact_or_eof(&mut dec_reader, &mut raw_target_buf)
-        .map_err(|e| format!("error reading decoded video frame: {e}"))?
-    {
-        if cancel.load(Ordering::Relaxed) {
-            drop(enc_writer);
-            let _ = decoder.kill();
-            let _ = encoder.kill();
-            let _ = decoder.wait();
-            let _ = encoder.wait();
-            let _ = fs::remove_file(&mp4_path);
-            let _ = tx.send(VideoProgressMsg::Cancelled);
-            return Ok(());
+    // Dedicated background MP4 encoder writer thread so H.264 encoding overlaps with solving
+    let internal_stop = Arc::new(AtomicBool::new(false));
+    let (enc_tx, enc_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let enc_stop = Arc::clone(&internal_stop);
+    let enc_cancel = Arc::clone(cancel);
+    let enc_thread = std::thread::spawn(move || -> Result<(), String> {
+        while let Ok(rgb) = enc_rx.recv() {
+            if enc_cancel.load(Ordering::Relaxed) || enc_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(e) = enc_writer.write_all(&rgb) {
+                enc_stop.store(true, Ordering::Relaxed);
+                return Err(format!("error writing frame to MP4 encoder: {e}"));
+            }
         }
-
-        for (dst, chunk) in target_pixels.iter_mut().zip(raw_target_buf.chunks_exact(3)) {
-            *dst = (chunk[0], chunk[1], chunk[2]);
+        if !enc_cancel.load(Ordering::Relaxed) && !enc_stop.load(Ordering::Relaxed) {
+            enc_writer
+                .flush()
+                .map_err(|e| format!("failed to flush encoder: {e}"))?;
         }
+        drop(enc_writer);
+        Ok(())
+    });
 
-        let Some(assignments) = session.solve_frame(
-            &current_source_pixels,
-            &target_pixels,
-            &weights,
-            scaled_prox,
-            config.solver_mode,
-            config.chain_frames,
-            cancel,
-        ) else {
-            drop(enc_writer);
-            let _ = decoder.kill();
-            let _ = encoder.kill();
-            let _ = decoder.wait();
-            let _ = encoder.wait();
-            let _ = fs::remove_file(&mp4_path);
-            let _ = tx.send(VideoProgressMsg::Cancelled);
-            return Ok(());
-        };
+    if worker_count == 1 {
+        // Sequential frame-chained or single-frame path (still overlaps H.264 encoding!)
+        let mut session = OptimalFastSession::from_shared_gpu(grid_w, grid_h, shared_gpu.clone());
+        let mut raw_target_buf = vec![0u8; frame_bytes];
+        let mut target_pixels = vec![(0u8, 0u8, 0u8); n_pixels];
 
-        let mut next_source_pixels = if config.chain_frames {
-            Vec::with_capacity(n_pixels)
-        } else {
-            Vec::new()
-        };
+        while read_exact_or_eof(&mut dec_reader, &mut raw_target_buf)
+            .map_err(|e| format!("error reading decoded video frame: {e}"))?
+        {
+            if cancel.load(Ordering::Relaxed) || internal_stop.load(Ordering::Relaxed) {
+                break;
+            }
 
-        for (target_idx, &source_idx) in assignments.iter().enumerate() {
-            let (r, g, b) = current_source_pixels[source_idx];
-            let base = target_idx * 3;
-            solved_rgb[base] = r;
-            solved_rgb[base + 1] = g;
-            solved_rgb[base + 2] = b;
+            for (dst, chunk) in target_pixels.iter_mut().zip(raw_target_buf.chunks_exact(3)) {
+                *dst = (chunk[0], chunk[1], chunk[2]);
+            }
+
+            let Some(assignments) = session.solve_frame(
+                &current_source_pixels,
+                &target_pixels,
+                &weights,
+                scaled_prox,
+                config.solver_mode,
+                config.chain_frames,
+                config.bad_apple_mode,
+                cancel,
+            ) else {
+                break;
+            };
+
+            let mut solved_rgb = vec![0u8; frame_bytes];
+            let mut next_source_pixels = if config.chain_frames {
+                Vec::with_capacity(n_pixels)
+            } else {
+                Vec::new()
+            };
+
+            for (target_idx, &source_idx) in assignments.iter().enumerate() {
+                let (r, g, b) = current_source_pixels[source_idx];
+                let base = target_idx * 3;
+                solved_rgb[base] = r;
+                solved_rgb[base + 1] = g;
+                solved_rgb[base + 2] = b;
+                if config.chain_frames {
+                    next_source_pixels.push((r, g, b));
+                }
+            }
+
             if config.chain_frames {
-                next_source_pixels.push((r, g, b));
+                current_source_pixels = next_source_pixels;
+            }
+
+            let preview_rgb = make_preview_frame(&solved_rgb, grid_w, grid_h, preview_w, preview_h);
+            if enc_tx.send(solved_rgb).is_err() {
+                internal_stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            playback_frames.push(preview_rgb.clone());
+
+            frame_idx += 1;
+            let avg_ms = solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
+            let _ = tx.send(VideoProgressMsg::FrameSolved {
+                frame_index: frame_idx,
+                total_expected: expected_count,
+                source_frame_number: start_1based + frame_idx - 1,
+                preview_width: preview_w,
+                preview_height: preview_h,
+                preview_rgb,
+                using_gpu: session.is_using_gpu() && needs_gpu_solver,
+                avg_ms_per_frame: avg_ms,
+            });
+        }
+
+        drop(enc_tx);
+        let enc_thread_res = enc_thread
+            .join()
+            .unwrap_or_else(|_| Err("encoder thread panicked".to_owned()));
+
+        if cancel.load(Ordering::Relaxed) {
+            let _ = decoder.kill();
+            let _ = encoder.kill();
+            let _ = decoder.wait();
+            let _ = encoder.wait();
+            let _ = fs::remove_file(&mp4_path);
+            let _ = tx.send(VideoProgressMsg::Cancelled);
+            return Ok(());
+        }
+        enc_thread_res?;
+    } else {
+        // Multi-worker parallel frame solver + shared multi-slot pipelined GPU engine + bounded RAM window
+        struct WorkChunk {
+            start_seq: u32,
+            frames: Vec<Vec<(u8, u8, u8)>>,
+        }
+        struct WorkQueue {
+            chunks: VecDeque<WorkChunk>,
+            closed: bool,
+        }
+        struct SolvedFrame {
+            seq: u32,
+            solved_rgb: Vec<u8>,
+            preview_rgb: Vec<u8>,
+            using_gpu: bool,
+        }
+
+        let chunk_size: usize =
+            if config.solver_mode == VideoSolverMode::FastVideo && needs_gpu_solver {
+                if let Some(total) = expected_count {
+                    ((total as usize) / worker_count).clamp(1, 8)
+                } else {
+                    8
+                }
+            } else {
+                2
+            };
+        let max_window_frames: u32 = ((worker_count * chunk_size * 2).max(16)) as u32;
+        let max_queued_chunks: usize = worker_count + 2;
+
+        let work_queue = Arc::new((
+            Mutex::new(WorkQueue {
+                chunks: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let emitted_window = Arc::new((Mutex::new(0u32), Condvar::new()));
+        let (result_tx, result_rx) = mpsc::channel::<SolvedFrame>();
+
+        // Background Decoder Thread: streams decoded video frames into contiguous chunks
+        let dec_queue = Arc::clone(&work_queue);
+        let dec_window = Arc::clone(&emitted_window);
+        let dec_cancel = Arc::clone(cancel);
+        let dec_stop = Arc::clone(&internal_stop);
+        let dec_thread = std::thread::spawn(move || -> Result<(), String> {
+            let mut raw_target_buf = vec![0u8; frame_bytes];
+            let mut seq: u32 = 0;
+            let mut cur_chunk_start: u32 = 0;
+            let mut cur_chunk: Vec<Vec<(u8, u8, u8)>> = Vec::with_capacity(chunk_size);
+
+            loop {
+                if dec_cancel.load(Ordering::Relaxed) || dec_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                // Backpressure so reorder buffer stays tiny even on 6,500+ frame videos
+                {
+                    let (lock, cvar) = &*dec_window;
+                    let mut emitted = lock.lock().unwrap();
+                    while seq.saturating_sub(*emitted) >= max_window_frames
+                        && !dec_cancel.load(Ordering::Relaxed)
+                        && !dec_stop.load(Ordering::Relaxed)
+                    {
+                        let (g, _) = cvar
+                            .wait_timeout(emitted, Duration::from_millis(25))
+                            .unwrap();
+                        emitted = g;
+                    }
+                }
+                if dec_cancel.load(Ordering::Relaxed) || dec_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let got_frame = match read_exact_or_eof(&mut dec_reader, &mut raw_target_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        dec_stop.store(true, Ordering::Relaxed);
+                        let (ql, qc) = &*dec_queue;
+                        ql.lock().unwrap().closed = true;
+                        qc.notify_all();
+                        return Err(format!("error reading decoded video frame: {e}"));
+                    }
+                };
+                if !got_frame {
+                    break;
+                }
+
+                let mut target_pixels = Vec::with_capacity(n_pixels);
+                for chunk in raw_target_buf.chunks_exact(3) {
+                    target_pixels.push((chunk[0], chunk[1], chunk[2]));
+                }
+                if cur_chunk.is_empty() {
+                    cur_chunk_start = seq;
+                }
+                cur_chunk.push(target_pixels);
+                seq += 1;
+
+                if cur_chunk.len() >= chunk_size {
+                    let batch = std::mem::replace(&mut cur_chunk, Vec::with_capacity(chunk_size));
+                    let (ql, qc) = &*dec_queue;
+                    let mut q = ql.lock().unwrap();
+                    while q.chunks.len() >= max_queued_chunks
+                        && !dec_cancel.load(Ordering::Relaxed)
+                        && !dec_stop.load(Ordering::Relaxed)
+                    {
+                        let (g, _) = qc.wait_timeout(q, Duration::from_millis(25)).unwrap();
+                        q = g;
+                    }
+                    if dec_cancel.load(Ordering::Relaxed) || dec_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    q.chunks.push_back(WorkChunk {
+                        start_seq: cur_chunk_start,
+                        frames: batch,
+                    });
+                    qc.notify_one();
+                }
+            }
+
+            if !cur_chunk.is_empty()
+                && !dec_cancel.load(Ordering::Relaxed)
+                && !dec_stop.load(Ordering::Relaxed)
+            {
+                let (ql, qc) = &*dec_queue;
+                let mut q = ql.lock().unwrap();
+                q.chunks.push_back(WorkChunk {
+                    start_seq: cur_chunk_start,
+                    frames: cur_chunk,
+                });
+                qc.notify_one();
+            }
+
+            let (ql, qc) = &*dec_queue;
+            ql.lock().unwrap().closed = true;
+            qc.notify_all();
+            Ok(())
+        });
+
+        // Spawn W parallel solver workers, each owning an independent GPU slot + warm-start state
+        let source_arc = Arc::new(current_source_pixels);
+        let weights_arc = Arc::new(weights);
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let w_queue = Arc::clone(&work_queue);
+            let w_result_tx = result_tx.clone();
+            let w_source = Arc::clone(&source_arc);
+            let w_weights = Arc::clone(&weights_arc);
+            let w_shared_gpu = shared_gpu.clone();
+            let w_cancel = Arc::clone(cancel);
+            let w_stop = Arc::clone(&internal_stop);
+            let solver_mode = config.solver_mode;
+            let bad_apple_mode = config.bad_apple_mode;
+
+            worker_handles.push(std::thread::spawn(move || {
+                let mut session = OptimalFastSession::from_shared_gpu(grid_w, grid_h, w_shared_gpu);
+                let mut last_seq_plus_one: Option<u32> = None;
+
+                loop {
+                    let chunk = {
+                        let (ql, qc) = &*w_queue;
+                        let mut q = ql.lock().unwrap();
+                        loop {
+                            if w_cancel.load(Ordering::Relaxed) || w_stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(c) = q.chunks.pop_front() {
+                                qc.notify_all();
+                                break Some(c);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            let (g, _) = qc.wait_timeout(q, Duration::from_millis(25)).unwrap();
+                            q = g;
+                        }
+                    };
+
+                    let Some(chunk) = chunk else {
+                        break;
+                    };
+
+                    if last_seq_plus_one != Some(chunk.start_seq) {
+                        session.reset_warm_state();
+                    }
+
+                    for (offset, target_pixels) in chunk.frames.into_iter().enumerate() {
+                        if w_cancel.load(Ordering::Relaxed) || w_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let Some(assignments) = session.solve_frame(
+                            &w_source,
+                            &target_pixels,
+                            &w_weights,
+                            scaled_prox,
+                            solver_mode,
+                            false,
+                            bad_apple_mode,
+                            &w_cancel,
+                        ) else {
+                            return;
+                        };
+
+                        let mut solved_rgb = vec![0u8; frame_bytes];
+                        for (target_idx, &source_idx) in assignments.iter().enumerate() {
+                            let (r, g, b) = w_source[source_idx];
+                            let base = target_idx * 3;
+                            solved_rgb[base] = r;
+                            solved_rgb[base + 1] = g;
+                            solved_rgb[base + 2] = b;
+                        }
+                        let preview_rgb =
+                            make_preview_frame(&solved_rgb, grid_w, grid_h, preview_w, preview_h);
+                        let seq = chunk.start_seq + offset as u32;
+                        last_seq_plus_one = Some(seq + 1);
+                        let _ = w_result_tx.send(SolvedFrame {
+                            seq,
+                            solved_rgb,
+                            preview_rgb,
+                            using_gpu: session.is_using_gpu() && needs_gpu_solver,
+                        });
+                    }
+                }
+            }));
+        }
+        drop(result_tx);
+
+        // Main Coordinator: reorders frames strictly in sequence, streams to Encoder + UI preview
+        let mut pending: BTreeMap<u32, SolvedFrame> = BTreeMap::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) || internal_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            match result_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(solved) => {
+                    pending.insert(solved.seq, solved);
+                    while let Some(next_frame) = pending.remove(&frame_idx) {
+                        if enc_tx.send(next_frame.solved_rgb).is_err() {
+                            internal_stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        playback_frames.push(next_frame.preview_rgb.clone());
+                        frame_idx += 1;
+
+                        {
+                            let (lock, cvar) = &*emitted_window;
+                            *lock.lock().unwrap() = frame_idx;
+                            cvar.notify_all();
+                        }
+
+                        let avg_ms =
+                            solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
+                        let _ = tx.send(VideoProgressMsg::FrameSolved {
+                            frame_index: frame_idx,
+                            total_expected: expected_count,
+                            source_frame_number: start_1based + frame_idx - 1,
+                            preview_width: preview_w,
+                            preview_height: preview_h,
+                            preview_rgb: next_frame.preview_rgb,
+                            using_gpu: next_frame.using_gpu,
+                            avg_ms_per_frame: avg_ms,
+                        });
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
 
-        if config.chain_frames {
-            current_source_pixels = next_source_pixels;
+        if cancel.load(Ordering::Relaxed) || internal_stop.load(Ordering::Relaxed) {
+            internal_stop.store(true, Ordering::Relaxed);
+            {
+                let (ql, qc) = &*work_queue;
+                ql.lock().unwrap().closed = true;
+                qc.notify_all();
+            }
+            {
+                let (wl, wc) = &*emitted_window;
+                let _g = wl.lock().unwrap();
+                wc.notify_all();
+            }
+            let _ = decoder.kill();
         }
 
-        enc_writer
-            .write_all(&solved_rgb)
-            .map_err(|e| format!("error writing frame to MP4 encoder: {e}"))?;
+        drop(enc_tx);
+        for h in worker_handles {
+            let _ = h.join();
+        }
+        let dec_thread_res = dec_thread
+            .join()
+            .unwrap_or_else(|_| Err("decoder thread panicked".to_owned()));
+        let enc_thread_res = enc_thread
+            .join()
+            .unwrap_or_else(|_| Err("encoder thread panicked".to_owned()));
 
-        let preview_rgb = make_preview_frame(&solved_rgb, grid_w, grid_h, preview_w, preview_h);
-        playback_frames.push(preview_rgb.clone());
-
-        frame_idx += 1;
-        let avg_ms = solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
-        let _ = tx.send(VideoProgressMsg::FrameSolved {
-            frame_index: frame_idx,
-            total_expected: expected_count,
-            source_frame_number: start_1based + frame_idx - 1,
-            preview_width: preview_w,
-            preview_height: preview_h,
-            preview_rgb,
-            using_gpu: session.is_using_gpu(),
-            avg_ms_per_frame: avg_ms,
-        });
+        if cancel.load(Ordering::Relaxed) {
+            let _ = decoder.kill();
+            let _ = encoder.kill();
+            let _ = decoder.wait();
+            let _ = encoder.wait();
+            let _ = fs::remove_file(&mp4_path);
+            let _ = tx.send(VideoProgressMsg::Cancelled);
+            return Ok(());
+        }
+        dec_thread_res?;
+        enc_thread_res?;
     }
 
     let _ = tx.send(VideoProgressMsg::Status("finalizing mp4...".to_owned()));
-
-    enc_writer
-        .flush()
-        .map_err(|e| format!("failed to flush encoder: {e}"))?;
-    drop(enc_writer);
 
     let _ = decoder.wait();
     let enc_status = encoder
@@ -1124,7 +1513,7 @@ fn run_video_generation(
         .and_then(|s| s.to_str())
         .unwrap_or("video");
     let suggested_filename = format!(
-        "obamified_{}_{}_{}x{}.mp4",
+        "BadAppleified_{}_{}_{}x{}.mp4",
         stem,
         config.frame_range.suffix(),
         grid_w,
@@ -1141,7 +1530,7 @@ fn run_video_generation(
         output_width: output_w,
         output_height: output_h,
         suggested_filename,
-        used_gpu: session.is_using_gpu(),
+        used_gpu,
         total_elapsed_secs: started.elapsed().as_secs_f32(),
     }));
 
@@ -1213,5 +1602,113 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
         // Portrait 1080x1920 (9:16) at sidelen=128 -> 72x128
         let (pw, ph) = VideoFraming::NativeAspect.grid_dims(128, 1080, 1920);
         assert_eq!((pw, ph), (72, 128));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_badapple_video_profile() {
+        let video_path = PathBuf::from("badapple.mp4");
+        assert!(video_path.is_file(), "badapple.mp4 missing");
+        let source_img = default_obama_image();
+
+        let configs = [
+            (
+                "128x96 Color FastVideo prox=2 (45-64)",
+                128u32,
+                2i64,
+                VideoSolverMode::FastVideo,
+                false,
+                FrameRange::Range { start: 45, end: 64 },
+            ),
+            (
+                "128x96 Color FastVideo prox=0 (45-54)",
+                128u32,
+                0i64,
+                VideoSolverMode::FastVideo,
+                false,
+                FrameRange::Range { start: 45, end: 54 },
+            ),
+            (
+                "128x96 BadApple FastVideo prox=2 (45-64)",
+                128u32,
+                2i64,
+                VideoSolverMode::FastVideo,
+                true,
+                FrameRange::Range { start: 45, end: 64 },
+            ),
+            (
+                "128x96 BadApple prox=0 (45-165)",
+                128u32,
+                0i64,
+                VideoSolverMode::FastVideo,
+                true,
+                FrameRange::Range {
+                    start: 45,
+                    end: 165,
+                },
+            ),
+            (
+                "256x192 BadApple FastVideo prox=2 (45-54)",
+                256u32,
+                2i64,
+                VideoSolverMode::FastVideo,
+                true,
+                FrameRange::Range { start: 45, end: 54 },
+            ),
+        ];
+
+        for (label, sidelen, prox, mode, bad_apple_mode, range) in configs {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cfg = VideoJobConfig {
+                video_path: video_path.clone(),
+                source_image: source_img.clone(),
+                source_crop: CropScale::identity(),
+                sidelen,
+                output_size: 512,
+                proximity_importance: prox,
+                solver_mode: mode,
+                chain_frames: false,
+                bad_apple_mode,
+                framing: VideoFraming::NativeAspect,
+                frame_range: range,
+                include_audio: true,
+            };
+            let t0 = Instant::now();
+            let consumer = std::thread::spawn(move || {
+                let mut frames = 0usize;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        VideoProgressMsg::FrameSolved {
+                            frame_index,
+                            avg_ms_per_frame,
+                            using_gpu,
+                            ..
+                        } => {
+                            if frame_index == 1 || frame_index % 5 == 0 {
+                                eprintln!(
+                                    "  [{label}] frame {frame_index} avg={avg_ms_per_frame:.1}ms/f gpu={using_gpu}"
+                                );
+                            }
+                        }
+                        VideoProgressMsg::Done(done) => {
+                            frames = done.frames.len();
+                            let _ = fs::remove_file(&done.mp4_path);
+                        }
+                        VideoProgressMsg::Error(e) => eprintln!("  [{label}] ERROR: {e}"),
+                        _ => {}
+                    }
+                }
+                frames
+            });
+            run_video_generation(cfg, &tx, &cancel, None).expect("video generation failed");
+            drop(tx);
+            let frames = consumer.join().unwrap();
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "VIDEO [{label}]: {frames} frames in {wall_ms:.1}ms ({:.1} ms/f)",
+                wall_ms / frames.max(1) as f64
+            );
+        }
     }
 }

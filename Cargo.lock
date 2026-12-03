@@ -444,6 +444,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "badappleify"
+version = "0.3.0"
+dependencies = [
+ "bytemuck",
+ "color_quant",
+ "console_error_panic_hook",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "egui_extras",
+ "env_logger",
+ "frand",
+ "futures",
+ "futures-intrusive",
+ "gif",
+ "image",
+ "indexmap",
+ "log",
+ "opener",
+ "palette",
+ "pathfinding",
+ "pollster",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde-wasm-bindgen",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2367,40 +2401,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "obamify"
-version = "0.3.0"
-dependencies = [
- "bytemuck",
- "color_quant",
- "console_error_panic_hook",
- "eframe",
- "egui",
- "egui-wgpu",
- "egui_extras",
- "env_logger",
- "frand",
- "futures",
- "futures-intrusive",
- "gif",
- "image",
- "indexmap",
- "log",
- "opener",
- "palette",
- "pathfinding",
- "pollster",
- "rayon",
- "rfd",
- "serde",
- "serde-wasm-bindgen",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "wgpu",
 ]
 
 [[package]]

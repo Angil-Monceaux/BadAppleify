@@ -24,11 +24,11 @@
 //!    preserving exact `eps`-CS and monotonic prices!
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -56,6 +56,101 @@ const ROOT_BIT: u32 = 1 << 30;
 const INDEX_MASK: u32 = !(DEFERRED_BIT | ROOT_BIT);
 const EPS_DIVISOR: u64 = 5;
 
+const TILE_SHIFT: usize = 3;
+const TILE_SIZE: usize = 1 << TILE_SHIFT; // 8x8 source tiles for exact SAP lower-bound pruning
+
+/// Per-tile source RGB bounding box & coordinate span for exact O(1) 64-pixel tile pruning in SAP.
+#[derive(Clone, Copy)]
+struct SourceTile {
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    min_r: i32,
+    max_r: i32,
+    min_g: i32,
+    max_g: i32,
+    min_b: i32,
+    max_b: i32,
+    count: u16,
+}
+
+/// Converts an RGB pixel to perceived Rec.601 brightness in `0..=255`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+pub fn rgb_to_luma_u8(r: u8, g: u8, b: u8) -> u8 {
+    ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+}
+
+/// High-precision Rec.601 brightness key (`0..=255_000`) for tie-free 1D optimal transport sorting.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn rgb_to_luma_key(r: u8, g: u8, b: u8) -> u32 {
+    299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32
+}
+
+/// 2D Morton (Z-order) code for spatially coherent tie-breaking inside flat B&W regions.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
+fn morton2d(x: u32, y: u32) -> u32 {
+    #[inline(always)]
+    fn spread(mut v: u32) -> u32 {
+        v &= 0xFFFF;
+        v = (v | (v << 8)) & 0x00FF_00FF;
+        v = (v | (v << 4)) & 0x0F0F_0F0F;
+        v = (v | (v << 2)) & 0x3333_3333;
+        v = (v | (v << 1)) & 0x5555_5555;
+        v
+    }
+    spread(x) | (spread(y) << 1)
+}
+
+/// Exact globally-optimal O(N log N) 1D Optimal Transport solver for Bad Apple (brightness-only)
+/// mode when `proximity_importance == 0` (by the Rearrangement Inequality).
+/// Uses 2D Morton spatial order to keep pixels smoothly clustered within flat black/white regions.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn solve_brightness_exact_zero_prox(
+    source_pixels: &[(u8, u8, u8)],
+    target_pixels: &[(u8, u8, u8)],
+    width: u32,
+    height: u32,
+) -> Vec<usize> {
+    let n = (width * height) as usize;
+    debug_assert_eq!(source_pixels.len(), n);
+    debug_assert_eq!(target_pixels.len(), n);
+    if n == 0 {
+        return Vec::new();
+    }
+    let w = width as usize;
+
+    let mut src_order: Vec<(u64, u32)> = (0..n)
+        .map(|idx| {
+            let (r, g, b) = source_pixels[idx];
+            let luma = rgb_to_luma_key(r, g, b) as u64;
+            let code = morton2d((idx % w) as u32, (idx / w) as u32) as u64;
+            ((luma << 32) | code, idx as u32)
+        })
+        .collect();
+
+    let mut tgt_order: Vec<(u64, u32)> = (0..n)
+        .map(|idx| {
+            let (r, g, b) = target_pixels[idx];
+            let luma = rgb_to_luma_key(r, g, b) as u64;
+            let code = morton2d((idx % w) as u32, (idx / w) as u32) as u64;
+            ((luma << 32) | code, idx as u32)
+        })
+        .collect();
+
+    src_order.sort_unstable_by_key(|&(k, _)| k);
+    tgt_order.sort_unstable_by_key(|&(k, _)| k);
+
+    let mut assignments = vec![0usize; n];
+    for (&(_, tgt_idx), &(_, src_idx)) in tgt_order.iter().zip(src_order.iter()) {
+        assignments[tgt_idx as usize] = src_idx as usize;
+    }
+    assignments
+}
+
 /// Structure-of-Arrays problem representation for fast vectorized CPU access.
 struct ProblemData {
     width: usize,
@@ -73,6 +168,12 @@ struct ProblemData {
     tgt_g: Vec<i32>,
     tgt_b: Vec<i32>,
     tgt_w: Vec<u64>,
+    // 8x8 source tiles for exact bounding-box pruning in SAP when spatial_weight > 0
+    tiles_w: usize,
+    tiles: Vec<SourceTile>,
+    // Exact target cost-signature IDs when spatial_weight == 0 (for O(1) dominance pruning in SAP)
+    row_sig_id: Vec<u32>,
+    num_sigs: usize,
 }
 
 impl ProblemData {
@@ -124,11 +225,92 @@ impl ProblemData {
             tgt_w.push(weights[idx].max(0) as u64);
         }
 
+        let spatial_weight = proximity_importance.max(0) as u64;
+
+        let tiles_w = w.div_ceil(TILE_SIZE);
+        let tiles_h = h.div_ceil(TILE_SIZE);
+        let mut tiles = Vec::with_capacity(tiles_w * tiles_h);
+        if spatial_weight > 0 {
+            for ty in 0..tiles_h {
+                let y0 = ty * TILE_SIZE;
+                let y1 = (y0 + TILE_SIZE).min(h) - 1;
+                for tx in 0..tiles_w {
+                    let x0 = tx * TILE_SIZE;
+                    let x1 = (x0 + TILE_SIZE).min(w) - 1;
+                    let mut min_r = 255i32;
+                    let mut max_r = 0i32;
+                    let mut min_g = 255i32;
+                    let mut max_g = 0i32;
+                    let mut min_b = 255i32;
+                    let mut max_b = 0i32;
+                    for sy in y0..=y1 {
+                        let row_off = sy * w;
+                        for sx in x0..=x1 {
+                            let j = row_off + sx;
+                            let r = src_r[j];
+                            let g = src_g[j];
+                            let b = src_b[j];
+                            if r < min_r {
+                                min_r = r;
+                            }
+                            if r > max_r {
+                                max_r = r;
+                            }
+                            if g < min_g {
+                                min_g = g;
+                            }
+                            if g > max_g {
+                                max_g = g;
+                            }
+                            if b < min_b {
+                                min_b = b;
+                            }
+                            if b > max_b {
+                                max_b = b;
+                            }
+                        }
+                    }
+                    tiles.push(SourceTile {
+                        x0: x0 as i32,
+                        x1: x1 as i32,
+                        y0: y0 as i32,
+                        y1: y1 as i32,
+                        min_r,
+                        max_r,
+                        min_g,
+                        max_g,
+                        min_b,
+                        max_b,
+                        count: ((x1 - x0 + 1) * (y1 - y0 + 1)) as u16,
+                    });
+                }
+            }
+        }
+
+        let mut row_sig_id = Vec::new();
+        let mut num_sigs = 0usize;
+        if spatial_weight == 0 {
+            row_sig_id.reserve(n);
+            let mut sig_map: HashMap<u64, u32> = HashMap::with_capacity(256);
+            for i in 0..n {
+                let key = (tgt_r[i] as u64)
+                    | ((tgt_g[i] as u64) << 8)
+                    | ((tgt_b[i] as u64) << 16)
+                    | (tgt_w[i] << 24);
+                let id = *sig_map.entry(key).or_insert_with(|| {
+                    let next = num_sigs as u32;
+                    num_sigs += 1;
+                    next
+                });
+                row_sig_id.push(id);
+            }
+        }
+
         Self {
             width: w,
             height: h,
             n,
-            spatial_weight: proximity_importance.max(0) as u64,
+            spatial_weight,
             src_x,
             src_y,
             src_r,
@@ -140,6 +322,10 @@ impl ProblemData {
             tgt_g,
             tgt_b,
             tgt_w,
+            tiles_w,
+            tiles,
+            row_sig_id,
+            num_sigs,
         }
     }
 
@@ -408,6 +594,456 @@ struct GpuTopKOut {
     val_hi: [u32; TOP_M],
 }
 
+/// Lightweight non-blocking background `wgpu::Device::poll(Poll)` driver shared across multiple
+/// concurrent GPU slots so slots never serialize on `PollType::Wait`. Parks on a `Condvar` (0% CPU)
+/// whenever no GPU readback is in flight. 100% compatible with Vulkan, DX12, and Intel macOS Metal.
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuPoller {
+    in_flight: Arc<AtomicUsize>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuPoller {
+    fn new(device: wgpu::Device) -> Arc<Self> {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let in_flight_bg = Arc::clone(&in_flight);
+        let wake_bg = Arc::clone(&wake);
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let handle = std::thread::spawn(move || {
+            while !shutdown_bg.load(Ordering::Acquire) {
+                if in_flight_bg.load(Ordering::Acquire) == 0 {
+                    let (lock, cvar) = &*wake_bg;
+                    let mut notified = lock.lock().unwrap();
+                    while in_flight_bg.load(Ordering::Acquire) == 0
+                        && !shutdown_bg.load(Ordering::Acquire)
+                    {
+                        notified = cvar.wait(notified).unwrap();
+                    }
+                    *notified = false;
+                    continue;
+                }
+                let _ = device.poll(wgpu::PollType::Poll);
+                if in_flight_bg.load(Ordering::Acquire) > 0 {
+                    std::thread::yield_now();
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    if in_flight_bg.load(Ordering::Acquire) > 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                }
+            }
+        });
+
+        Arc::new(Self {
+            in_flight,
+            wake,
+            shutdown,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    fn begin_flight(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let (lock, cvar) = &*self.wake;
+        let mut notified = lock.lock().unwrap();
+        *notified = true;
+        cvar.notify_one();
+    }
+
+    fn end_flight_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_flight)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for GpuPoller {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut notified) = lock.lock() {
+            *notified = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Shared multi-slot GPU compute engine for parallel multi-frame video solving.
+/// Compiles the WGSL shader once and lets `W` concurrent worker threads submit independent
+/// compute batches + async readbacks simultaneously without blocking each other or the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SharedGpuEngine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    bgl: wgpu::BindGroupLayout,
+    shared_src_buf: Option<Arc<wgpu::Buffer>>,
+    poller: Arc<GpuPoller>,
+    is_discrete: bool,
+    grid_w: u32,
+    grid_h: u32,
+    n_pixels: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_auction_pipeline(
+    device: &wgpu::Device,
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("auction_topk.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/auction_topk.wgsl").into()),
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("auction_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(
+                        std::mem::size_of::<GpuAuctionParams>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("auction_pl"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("auction_topk_pipeline"),
+        layout: Some(&pipeline_layout),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    (bgl, pipeline)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request_standalone_compute_device() -> Option<(wgpu::Device, wgpu::Queue, bool)> {
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok()?;
+    let is_discrete = adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("badappleify_compute_device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: Default::default(),
+    }))
+    .ok()?;
+    Some((device, queue, is_discrete))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SharedGpuEngine {
+    /// Creates a dedicated multi-slot GPU compute engine (preferring a standalone high-performance
+    /// device so video solving never stalls on egui's render queue, falling back to `fallback_ctx`).
+    pub fn try_new(
+        grid_w: u32,
+        grid_h: u32,
+        shared_source_pixels: Option<&[(u8, u8, u8)]>,
+        fallback_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+    ) -> Option<Arc<Self>> {
+        let (device, queue, is_discrete) = request_standalone_compute_device()
+            .or_else(|| fallback_ctx.map(|(d, q)| (d, q, true)))?;
+
+        let limits = device.limits();
+        let n = (grid_w * grid_h) as usize;
+        let out_bytes = (n * std::mem::size_of::<GpuTopKOut>()) as u64;
+        if limits.max_compute_invocations_per_workgroup < 256
+            || limits.max_compute_workgroup_size_x < 256
+            || limits.max_storage_buffers_per_shader_stage < 5
+            || out_bytes > limits.max_storage_buffer_binding_size as u64
+            || out_bytes > limits.max_buffer_size
+        {
+            return None;
+        }
+
+        let (bgl, pipeline) = create_auction_pipeline(&device);
+        let shared_src_buf = shared_source_pixels.map(|src| {
+            use wgpu::util::DeviceExt;
+            let w = grid_w as usize;
+            let packed_src: Vec<GpuPackedSrc> = (0..n)
+                .map(|j| {
+                    let (r, g, b) = src[j];
+                    GpuPackedSrc {
+                        pos_xy: ((j % w) as u32) | (((j / w) as u32) << 16),
+                        rgb: (r as u32) | ((g as u32) << 8) | ((b as u32) << 16),
+                    }
+                })
+                .collect();
+            Arc::new(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("auction_shared_src_pixels"),
+                    contents: bytemuck::cast_slice(&packed_src),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                }),
+            )
+        });
+        let poller = GpuPoller::new(device.clone());
+
+        Some(Arc::new(Self {
+            device,
+            queue,
+            pipeline,
+            bgl,
+            shared_src_buf,
+            poller,
+            is_discrete,
+            grid_w,
+            grid_h,
+            n_pixels: n as u32,
+        }))
+    }
+
+    /// Recommended number of concurrent frame workers for this GPU + CPU combination.
+    /// Keeps Intel macOS integrated GPUs comfortable while saturating discrete GPUs + all CPU cores.
+    pub fn recommended_worker_count(&self) -> usize {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        if self.is_discrete {
+            (threads / 2).clamp(2, 6)
+        } else {
+            (threads / 2).clamp(2, 4)
+        }
+    }
+
+    fn create_slot(&self, prob: &ProblemData) -> Option<GpuTopKSolver> {
+        if prob.n != self.n_pixels as usize
+            || prob.width as u32 != self.grid_w
+            || prob.height as u32 != self.grid_h
+        {
+            return None;
+        }
+        let spatial_weight = u32::try_from(prob.spatial_weight).ok()?;
+        let n = prob.n;
+        let max_batch = n;
+        let out_bytes = (max_batch * std::mem::size_of::<GpuTopKOut>()) as u64;
+
+        use wgpu::util::DeviceExt;
+
+        let init_params = GpuAuctionParams {
+            grid_w: self.grid_w,
+            n_pixels: self.n_pixels,
+            spatial_weight,
+            batch_len: 0,
+            dispatch_x: 1,
+            grid_h: self.grid_h,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let params_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("auction_params"),
+                contents: bytemuck::bytes_of(&init_params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let (src_buf, shared_src) = if let Some(shared) = &self.shared_src_buf {
+            (Arc::clone(shared), true)
+        } else {
+            let packed_src: Vec<GpuPackedSrc> = (0..n)
+                .map(|j| GpuPackedSrc {
+                    pos_xy: (prob.src_x[j] as u32) | ((prob.src_y[j] as u32) << 16),
+                    rgb: (prob.src_r[j] as u32)
+                        | ((prob.src_g[j] as u32) << 8)
+                        | ((prob.src_b[j] as u32) << 16),
+                })
+                .collect();
+            (
+                Arc::new(
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("auction_src_pixels"),
+                            contents: bytemuck::cast_slice(&packed_src),
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        }),
+                ),
+                false,
+            )
+        };
+
+        let packed_tgt: Vec<GpuPackedTgt> = (0..n)
+            .map(|i| GpuPackedTgt {
+                pos_xy: (prob.tgt_x[i] as u32) | ((prob.tgt_y[i] as u32) << 16),
+                rgbw: (prob.tgt_r[i] as u32)
+                    | ((prob.tgt_g[i] as u32) << 8)
+                    | ((prob.tgt_b[i] as u32) << 16)
+                    | (((prob.tgt_w[i].min(255)) as u32) << 24),
+            })
+            .collect();
+
+        let tgt_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("auction_tgt_pixels"),
+                contents: bytemuck::cast_slice(&packed_tgt),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let prices_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("auction_prices"),
+            size: (n * std::mem::size_of::<GpuU64>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let active_rows_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("auction_active_rows"),
+            size: (max_batch * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("auction_out_topk"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let staging_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("auction_staging_readback"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("auction_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tgt_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: prices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: active_rows_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        Some(GpuTopKSolver {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            pipeline: self.pipeline.clone(),
+            bind_group,
+            params_buf,
+            src_buf,
+            shared_src,
+            tgt_buf,
+            prices_buf,
+            active_rows_buf,
+            out_buf,
+            staging_buf,
+            poller: Some(Arc::clone(&self.poller)),
+            is_discrete: self.is_discrete,
+            packed_prices_scratch: vec![GpuU64 { lo: 0, hi: 0 }; n],
+            max_batch,
+            grid_w: self.grid_w,
+            grid_h: self.grid_h,
+            n_pixels: self.n_pixels,
+            spatial_weight,
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct GpuTopKSolver {
     device: wgpu::Device,
@@ -415,12 +1051,15 @@ struct GpuTopKSolver {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
-    src_buf: wgpu::Buffer,
+    src_buf: Arc<wgpu::Buffer>,
+    shared_src: bool,
     tgt_buf: wgpu::Buffer,
     prices_buf: wgpu::Buffer,
     active_rows_buf: wgpu::Buffer,
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
+    poller: Option<Arc<GpuPoller>>,
+    is_discrete: bool,
     packed_prices_scratch: Vec<GpuU64>,
     max_batch: usize,
     grid_w: u32,
@@ -431,7 +1070,12 @@ struct GpuTopKSolver {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl GpuTopKSolver {
-    fn try_new(device: wgpu::Device, queue: wgpu::Queue, prob: &ProblemData) -> Option<Self> {
+    fn try_new(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        prob: &ProblemData,
+        is_discrete: bool,
+    ) -> Option<Self> {
         let limits = device.limits();
         if limits.max_compute_invocations_per_workgroup < 256
             || limits.max_compute_workgroup_size_x < 256
@@ -491,11 +1135,13 @@ impl GpuTopKSolver {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let src_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("auction_src_pixels"),
-            contents: bytemuck::cast_slice(&packed_src),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        });
+        let src_buf = Arc::new(
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("auction_src_pixels"),
+                contents: bytemuck::cast_slice(&packed_src),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            }),
+        );
 
         let tgt_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("auction_tgt_pixels"),
@@ -531,96 +1177,7 @@ impl GpuTopKSolver {
             mapped_at_creation: false,
         });
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("auction_topk.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../shaders/auction_topk.wgsl").into(),
-            ),
-        });
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("auction_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            GpuAuctionParams,
-                        >()
-                            as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("auction_pl"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("auction_topk_pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (bgl, pipeline) = create_auction_pipeline(&device);
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("auction_bg"),
@@ -660,11 +1217,14 @@ impl GpuTopKSolver {
             bind_group,
             params_buf,
             src_buf,
+            shared_src: false,
             tgt_buf,
             prices_buf,
             active_rows_buf,
             out_buf,
             staging_buf,
+            poller: None,
+            is_discrete,
             packed_prices_scratch: vec![GpuU64 { lo: 0, hi: 0 }; n],
             max_batch,
             grid_w,
@@ -685,14 +1245,18 @@ impl GpuTopKSolver {
             return false;
         };
         let n = prob.n;
-        let packed_src: Vec<GpuPackedSrc> = (0..n)
-            .map(|j| GpuPackedSrc {
-                pos_xy: (prob.src_x[j] as u32) | ((prob.src_y[j] as u32) << 16),
-                rgb: (prob.src_r[j] as u32)
-                    | ((prob.src_g[j] as u32) << 8)
-                    | ((prob.src_b[j] as u32) << 16),
-            })
-            .collect();
+        if !self.shared_src {
+            let packed_src: Vec<GpuPackedSrc> = (0..n)
+                .map(|j| GpuPackedSrc {
+                    pos_xy: (prob.src_x[j] as u32) | ((prob.src_y[j] as u32) << 16),
+                    rgb: (prob.src_r[j] as u32)
+                        | ((prob.src_g[j] as u32) << 8)
+                        | ((prob.src_b[j] as u32) << 16),
+                })
+                .collect();
+            self.queue
+                .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(&packed_src));
+        }
         let packed_tgt: Vec<GpuPackedTgt> = (0..n)
             .map(|i| GpuPackedTgt {
                 pos_xy: (prob.tgt_x[i] as u32) | ((prob.tgt_y[i] as u32) << 16),
@@ -704,30 +1268,14 @@ impl GpuTopKSolver {
             .collect();
 
         self.queue
-            .write_buffer(&self.src_buf, 0, bytemuck::cast_slice(&packed_src));
-        self.queue
             .write_buffer(&self.tgt_buf, 0, bytemuck::cast_slice(&packed_tgt));
         self.spatial_weight = spatial_weight;
         true
     }
 
     pub fn try_new_standalone(prob: &ProblemData) -> Option<Self> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("obamify_compute_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: Default::default(),
-        }))
-        .ok()?;
-        Self::try_new(device, queue, prob)
+        let (device, queue, is_discrete) = request_standalone_compute_device()?;
+        Self::try_new(device, queue, prob, is_discrete)
     }
 
     fn submit_batch(
@@ -785,12 +1333,23 @@ impl GpuTopKSolver {
         self.queue.submit(std::iter::once(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        self.staging_buf
-            .slice(0..byte_len)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        if let Some(poller) = &self.poller {
+            poller.begin_flight();
+            let in_flight = poller.end_flight_handle();
+            self.staging_buf
+                .slice(0..byte_len)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    let _ = tx.send(res);
+                });
+        } else {
+            self.staging_buf
+                .slice(0..byte_len)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
         rx
     }
 
@@ -801,7 +1360,9 @@ impl GpuTopKSolver {
         caches: &mut [RowCache],
         rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     ) {
-        let _ = self.device.poll(wgpu::PollType::Wait);
+        if self.poller.is_none() {
+            let _ = self.device.poll(wgpu::PollType::Wait);
+        }
         let map_res = rx.recv().expect("GPU readback channel dropped");
         map_res.expect("GPU staging buffer map failed");
 
@@ -846,12 +1407,35 @@ impl HybridScanner {
     #[cfg(not(target_arch = "wasm32"))]
     fn new(prob: &ProblemData, gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>) -> Self {
         let gpu = gpu_ctx
-            .and_then(|(device, queue)| GpuTopKSolver::try_new(device, queue, prob))
+            .and_then(|(device, queue)| GpuTopKSolver::try_new(device, queue, prob, true))
             .or_else(|| GpuTopKSolver::try_new_standalone(prob));
-        let gpu_fraction = if gpu.is_some() {
-            if prob.spatial_weight == 0 { 0.90 } else { 0.70 }
-        } else {
-            0.0
+        Self::from_gpu(prob, gpu)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_shared_engine(prob: &ProblemData, engine: Option<&SharedGpuEngine>) -> Self {
+        let gpu = engine.and_then(|e| e.create_slot(prob));
+        Self::from_gpu(prob, gpu)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_gpu(prob: &ProblemData, gpu: Option<GpuTopKSolver>) -> Self {
+        let gpu_fraction = match &gpu {
+            Some(g) if g.is_discrete => {
+                if prob.spatial_weight == 0 {
+                    0.92
+                } else {
+                    0.82
+                }
+            }
+            Some(_) => {
+                if prob.spatial_weight == 0 {
+                    0.75
+                } else {
+                    0.55
+                }
+            }
+            None => 0.0,
         };
         Self { gpu, gpu_fraction }
     }
@@ -896,40 +1480,66 @@ impl HybridScanner {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Small batches finish faster on CPU cores than a single PCIe GPU submit+readback.
+            // Small batches finish faster on CPU cores than a PCIe GPU submit+readback.
+            // With pipelined multi-slot GPU dispatch and the 36-barrier Bitonic shader,
+            // discrete GPUs efficiently absorb batches down to 16-24 rows.
+            let is_discrete = self.gpu.as_ref().is_some_and(|g| g.is_discrete);
             let min_gpu_batch = if prob.spatial_weight == 0 {
-                48
+                if is_discrete { 16 } else { 48 }
+            } else if is_discrete {
+                24
             } else if prob.width.max(prob.height) >= 200 {
-                192
+                96
             } else {
-                384
+                160
             };
             if self.gpu.is_none() || rows.len() < min_gpu_batch {
-                let scanned: Vec<RowCache> = rows
-                    .par_iter()
-                    .map(|&r| prob.scan_row_topk(r as usize, prices))
-                    .collect();
-                for (&r, c) in rows.iter().zip(scanned.into_iter()) {
-                    caches[r as usize] = c;
+                if rows.len() <= 8 {
+                    for &r in rows {
+                        caches[r as usize] = prob.scan_row_topk(r as usize, prices);
+                    }
+                } else {
+                    let scanned: Vec<RowCache> = rows
+                        .par_iter()
+                        .map(|&r| prob.scan_row_topk(r as usize, prices))
+                        .collect();
+                    for (&r, c) in rows.iter().zip(scanned.into_iter()) {
+                        caches[r as usize] = c;
+                    }
                 }
                 return;
             }
 
             let gpu = self.gpu.as_mut().unwrap();
             let total = rows.len();
-            let gpu_count = ((total as f64 * self.gpu_fraction).round() as usize)
-                .clamp(1, total.saturating_sub(1).max(1));
+            // On discrete GPUs, medium batches (<= 384 rows) go 100% to GPU to keep the GPU queue
+            // saturated and leave CPU cores completely free for sibling workers' cascades & SAP.
+            let gpu_count = if is_discrete && total <= 384 {
+                total
+            } else {
+                ((total as f64 * self.gpu_fraction).round() as usize)
+                    .clamp(1, total.saturating_sub(1).max(1))
+            };
             let (gpu_rows, cpu_rows) = rows.split_at(gpu_count);
 
             let t0 = std::time::Instant::now();
             // 1) Launch GPU asynchronously
             let rx = gpu.submit_batch(gpu_rows, prices);
 
-            // 2) Simultaneously saturate ALL CPU cores on the CPU slice!
-            let cpu_scanned: Vec<RowCache> = cpu_rows
-                .par_iter()
-                .map(|&r| prob.scan_row_topk(r as usize, prices))
-                .collect();
+            // 2) Simultaneously saturate CPU cores on the CPU slice (avoid Rayon overhead for tiny slices)
+            let cpu_scanned: Vec<RowCache> = if cpu_rows.is_empty() {
+                Vec::new()
+            } else if cpu_rows.len() <= 8 {
+                cpu_rows
+                    .iter()
+                    .map(|&r| prob.scan_row_topk(r as usize, prices))
+                    .collect()
+            } else {
+                cpu_rows
+                    .par_iter()
+                    .map(|&r| prob.scan_row_topk(r as usize, prices))
+                    .collect()
+            };
             let t_cpu = t0.elapsed().as_secs_f64().max(1e-6);
 
             // 3) Collect GPU results
@@ -940,17 +1550,24 @@ impl HybridScanner {
                 caches[r as usize] = c;
             }
 
-            // 4) Auto-balance GPU vs CPU share only on large batches where compute dominates latency
-            let min_tune_batch = if prob.spatial_weight == 0 { 512 } else { 1024 };
-            let min_gpu_frac = if prob.spatial_weight == 0 { 0.45 } else { 0.30 };
-            if !cpu_rows.is_empty() && total >= min_tune_batch && t_total >= 0.001 {
+            // 4) Auto-balance GPU vs CPU share so both finish together on any hardware (RTX or Intel Metal)
+            let min_tune_batch = if prob.spatial_weight == 0 { 256 } else { 384 };
+            let min_gpu_frac = if is_discrete {
+                if prob.spatial_weight == 0 { 0.50 } else { 0.35 }
+            } else {
+                0.20
+            };
+            let max_gpu_frac = if is_discrete { 0.98 } else { 0.92 };
+            if !cpu_rows.is_empty() && total >= min_tune_batch && t_total >= 0.0005 {
                 let wait_after_cpu = t_total - t_cpu;
                 if wait_after_cpu < t_cpu * 0.05 {
-                    self.gpu_fraction = (self.gpu_fraction + 0.06).clamp(min_gpu_frac, 0.96);
+                    self.gpu_fraction =
+                        (self.gpu_fraction + 0.05).clamp(min_gpu_frac, max_gpu_frac);
                 } else {
                     let gpu_rate = gpu_rows.len() as f64 / t_total;
                     let cpu_rate = cpu_rows.len() as f64 / t_cpu;
-                    let target = (gpu_rate / (gpu_rate + cpu_rate)).clamp(min_gpu_frac, 0.96);
+                    let target =
+                        (gpu_rate / (gpu_rate + cpu_rate)).clamp(min_gpu_frac, max_gpu_frac);
                     self.gpu_fraction = 0.6 * self.gpu_fraction + 0.4 * target;
                 }
             }
@@ -995,7 +1612,8 @@ fn tight_row_potential(
     cache_lb.max(eps_lb)
 }
 
-/// Helper to relax all columns of `row` (either spatially bounded or full scan) into Dijkstra.
+/// Helper to relax all columns of `row` (either 8x8 tile-pruned when `sw > 0`, or cost-signature
+/// deduplicated full scan when `sw == 0`) into Dijkstra. Zero heap allocations per row!
 #[allow(clippy::too_many_arguments)]
 fn relax_row_full(
     prob: &ProblemData,
@@ -1006,17 +1624,37 @@ fn relax_row_full(
     prices: &[u64],
     col_to_row: &[u32],
     visited: &[bool],
+    tile_min_price: &[u64],
+    tile_unvisited: &[u16],
+    min_price_global: u64,
+    sig_best_offset: &mut [i128],
     dist: &mut [u64],
     pred_col: &mut [u32],
     heap: &mut BinaryHeap<Reverse<(u64, u32)>>,
     best_free_dist: &mut u64,
+    eps_window: u64,
 ) {
-    let slack_budget = best_free_dist.saturating_sub(base_d);
+    let mut relax_limit = best_free_dist.saturating_add(eps_window);
+    let slack_budget = relax_limit.saturating_sub(base_d);
     if slack_budget == 0 {
         return;
     }
-    let max_val_needed = u_row.saturating_add(slack_budget);
+
     let sw = prob.spatial_weight;
+    if sw == 0 {
+        // Exact Cost-Signature Dominance Pruning:
+        // When spatial_weight == 0, any two rows with the same (r, g, b, w) have identical
+        // column costs. If an earlier full expansion had `base_d - u_row <= current`, every
+        // column already has `dist[j] <= cand(j)`, so this row can produce ZERO relaxations!
+        let sig = prob.row_sig_id[row] as usize;
+        let offset = (base_d as i128) - (u_row as i128);
+        if offset >= sig_best_offset[sig] {
+            return;
+        }
+        sig_best_offset[sig] = offset;
+    }
+
+    let mut max_val_needed = u_row.saturating_add(slack_budget);
 
     if sw > 0 && max_val_needed < u64::MAX {
         let w = prob.width;
@@ -1031,7 +1669,8 @@ fn relax_row_full(
         let tb = prob.tgt_b[row];
         let tw = prob.tgt_w[row];
 
-        let sp_w_bound = (max_val_needed as f64).sqrt().ceil() as u64 + 1;
+        let sp_budget = max_val_needed.saturating_sub(min_price_global);
+        let sp_w_bound = (sp_budget as f64).sqrt().ceil() as u64 + 1;
         let d2_bound = sp_w_bound / sw + 1;
         let r_max = ((d2_bound as f64).sqrt().ceil() as i32 + 1).min(max_dim_i);
 
@@ -1039,100 +1678,121 @@ fn relax_row_full(
         let x_hi = (tx + r_max).min(w_i - 1) as usize;
         let y_lo = (ty - r_max).max(0) as usize;
         let y_hi = (ty + r_max).min(h_i - 1) as usize;
-        let box_area = (x_hi - x_lo + 1) * (y_hi - y_lo + 1);
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if box_area >= 12_000 {
-            let best_fd = *best_free_dist;
-            let dist_ro: &[u64] = &*dist;
-            let updates: Vec<(usize, u64)> = (y_lo..=y_hi)
-                .into_par_iter()
-                .flat_map_iter(|sy| {
+        let tx_lo = x_lo >> TILE_SHIFT;
+        let tx_hi = x_hi >> TILE_SHIFT;
+        let ty_lo = y_lo >> TILE_SHIFT;
+        let ty_hi = y_hi >> TILE_SHIFT;
+        let tiles_w = prob.tiles_w;
+
+        // Exact 8x8 tile bounding-box + min-price + unvisited-count pruning (zero allocations!)
+        for tty in ty_lo..=ty_hi {
+            let tile_row_off = tty * tiles_w;
+            for ttx in tx_lo..=tx_hi {
+                let tidx = tile_row_off + ttx;
+                if tile_unvisited[tidx] == 0 {
+                    continue;
+                }
+                let t = &prob.tiles[tidx];
+                let min_dx = if tx < t.x0 {
+                    t.x0 - tx
+                } else if tx > t.x1 {
+                    tx - t.x1
+                } else {
+                    0
+                } as i64;
+                let min_dy = if ty < t.y0 {
+                    t.y0 - ty
+                } else if ty > t.y1 {
+                    ty - t.y1
+                } else {
+                    0
+                } as i64;
+                let min_d2 = (min_dx * min_dx + min_dy * min_dy) as u64;
+                if min_d2 > d2_bound {
+                    continue;
+                }
+                let min_sp_w = min_d2.saturating_mul(sw);
+                let min_base =
+                    tile_min_price[tidx].saturating_add(min_sp_w.saturating_mul(min_sp_w));
+                if min_base > max_val_needed {
+                    continue;
+                }
+                let min_dr = if tr < t.min_r {
+                    t.min_r - tr
+                } else if tr > t.max_r {
+                    tr - t.max_r
+                } else {
+                    0
+                } as i64;
+                let min_dg = if tg < t.min_g {
+                    t.min_g - tg
+                } else if tg > t.max_g {
+                    tg - t.max_g
+                } else {
+                    0
+                } as i64;
+                let min_db = if tb < t.min_b {
+                    t.min_b - tb
+                } else if tb > t.max_b {
+                    tb - t.max_b
+                } else {
+                    0
+                } as i64;
+                let min_color = ((min_dr * min_dr + min_dg * min_dg + min_db * min_db) as u64)
+                    .saturating_mul(tw);
+                if min_base.saturating_add(min_color) > max_val_needed {
+                    continue;
+                }
+
+                let sy0 = (t.y0 as usize).max(y_lo);
+                let sy1 = (t.y1 as usize).min(y_hi);
+                let sx0 = (t.x0 as usize).max(x_lo);
+                let sx1 = (t.x1 as usize).min(x_hi);
+                for sy in sy0..=sy1 {
                     let dy = (sy as i32 - ty) as i64;
                     let dy2 = (dy * dy) as u64;
                     let row_off = sy * w;
-                    (x_lo..=x_hi).filter_map(move |sx| {
+                    for sx in sx0..=sx1 {
                         let j = row_off + sx;
                         if visited[j] {
-                            return None;
+                            continue;
+                        }
+                        let d_cur = dist[j];
+                        if d_cur <= base_d {
+                            continue;
+                        }
+                        let col_cap = max_val_needed.min(u_row.saturating_add(d_cur - base_d));
+                        let p = prices[j];
+                        if p > col_cap {
+                            continue;
                         }
                         let dx = (sx as i32 - tx) as i64;
                         let d2 = dy2 + (dx * dx) as u64;
                         if d2 > d2_bound {
-                            return None;
-                        }
-                        let p = prices[j];
-                        if p >= max_val_needed {
-                            return None;
+                            continue;
                         }
                         let sp_w = d2 * sw;
                         let base = p.saturating_add(sp_w.saturating_mul(sp_w));
-                        if base >= max_val_needed {
-                            return None;
+                        if base > col_cap {
+                            continue;
                         }
                         let dr = tr - prob.src_r[j];
                         let dg = tg - prob.src_g[j];
                         let db = tb - prob.src_b[j];
                         let val = base + (dr * dr + dg * dg + db * db) as u64 * tw;
                         let cand = base_d + val.saturating_sub(u_row);
-                        if cand < dist_ro[j] && cand <= best_fd {
-                            Some((j, cand))
-                        } else {
-                            None
+                        if cand < d_cur && cand <= relax_limit {
+                            dist[j] = cand;
+                            pred_col[j] = pred_tag;
+                            heap.push(Reverse((cand, j as u32)));
+                            if col_to_row[j] == UNASSIGNED && cand < *best_free_dist {
+                                *best_free_dist = cand;
+                                relax_limit = best_free_dist.saturating_add(eps_window);
+                                max_val_needed =
+                                    u_row.saturating_add(relax_limit.saturating_sub(base_d));
+                            }
                         }
-                    })
-                })
-                .collect();
-
-            for (j, cand) in updates {
-                if cand < dist[j] && cand <= *best_free_dist {
-                    dist[j] = cand;
-                    pred_col[j] = pred_tag;
-                    heap.push(Reverse((cand, j as u32)));
-                    if col_to_row[j] == UNASSIGNED && cand < *best_free_dist {
-                        *best_free_dist = cand;
-                    }
-                }
-            }
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        let _ = box_area;
-
-        for sy in y_lo..=y_hi {
-            let dy = (sy as i32 - ty) as i64;
-            let dy2 = (dy * dy) as u64;
-            let row_off = sy * w;
-            for sx in x_lo..=x_hi {
-                let j = row_off + sx;
-                if visited[j] {
-                    continue;
-                }
-                let dx = (sx as i32 - tx) as i64;
-                let d2 = dy2 + (dx * dx) as u64;
-                if d2 > d2_bound {
-                    continue;
-                }
-                let p = prices[j];
-                if p >= max_val_needed {
-                    continue;
-                }
-                let sp_w = d2 * sw;
-                let base = p.saturating_add(sp_w.saturating_mul(sp_w));
-                if base >= max_val_needed {
-                    continue;
-                }
-                let dr = tr - prob.src_r[j];
-                let dg = tg - prob.src_g[j];
-                let db = tb - prob.src_b[j];
-                let val = base + (dr * dr + dg * dg + db * db) as u64 * tw;
-                let cand = base_d + val.saturating_sub(u_row);
-                if cand < dist[j] && cand <= *best_free_dist {
-                    dist[j] = cand;
-                    pred_col[j] = pred_tag;
-                    heap.push(Reverse((cand, j as u32)));
-                    if col_to_row[j] == UNASSIGNED && cand < *best_free_dist {
-                        *best_free_dist = cand;
                     }
                 }
             }
@@ -1146,58 +1806,17 @@ fn relax_row_full(
         let tx = prob.tgt_x[row];
         let ty = prob.tgt_y[row];
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if n >= 8192 {
-            let best_fd = *best_free_dist;
-            let dist_ro: &[u64] = &*dist;
-            let updates: Vec<(usize, u64)> = (0..n)
-                .into_par_iter()
-                .filter_map(|j| {
-                    if visited[j] {
-                        return None;
-                    }
-                    let p = prices[j];
-                    if p >= max_val_needed {
-                        return None;
-                    }
-                    let dr = tr - prob.src_r[j];
-                    let dg = tg - prob.src_g[j];
-                    let db = tb - prob.src_b[j];
-                    let mut val = p + (dr * dr + dg * dg + db * db) as u64 * tw;
-                    if sw > 0 {
-                        let dx = (tx - prob.src_x[j]) as i64;
-                        let dy = (ty - prob.src_y[j]) as i64;
-                        let sp_w = (dx * dx + dy * dy) as u64 * sw;
-                        val = val.saturating_add(sp_w.saturating_mul(sp_w));
-                    }
-                    let cand = base_d + val.saturating_sub(u_row);
-                    if cand < dist_ro[j] && cand <= best_fd {
-                        Some((j, cand))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            for (j, cand) in updates {
-                if cand < dist[j] && cand <= *best_free_dist {
-                    dist[j] = cand;
-                    pred_col[j] = pred_tag;
-                    heap.push(Reverse((cand, j as u32)));
-                    if col_to_row[j] == UNASSIGNED && cand < *best_free_dist {
-                        *best_free_dist = cand;
-                    }
-                }
-            }
-            return;
-        }
-
         for j in 0..n {
             if visited[j] {
                 continue;
             }
+            let d_cur = dist[j];
+            if d_cur <= base_d {
+                continue;
+            }
+            let col_cap = max_val_needed.min(u_row.saturating_add(d_cur - base_d));
             let p = prices[j];
-            if p >= max_val_needed {
+            if p > col_cap {
                 continue;
             }
             let dr = tr - prob.src_r[j];
@@ -1211,28 +1830,67 @@ fn relax_row_full(
                 val = val.saturating_add(sp_w.saturating_mul(sp_w));
             }
             let cand = base_d + val.saturating_sub(u_row);
-            if cand < dist[j] && cand <= *best_free_dist {
+            if cand < d_cur && cand <= relax_limit {
                 dist[j] = cand;
                 pred_col[j] = pred_tag;
                 heap.push(Reverse((cand, j as u32)));
                 if col_to_row[j] == UNASSIGNED && cand < *best_free_dist {
                     *best_free_dist = cand;
+                    relax_limit = best_free_dist.saturating_add(eps_window);
+                    max_val_needed = u_row.saturating_add(relax_limit.saturating_sub(base_d));
                 }
             }
         }
     }
 }
 
-/// Multi-source Lazy Bound-Edge Dijkstra shortest augmenting path!
+/// Reusable scratch buffers for Lazy Bound-Edge Multi-Augmenting AUCTION-SAP.
+struct SapScratch {
+    dist: Vec<u64>,
+    pred_col: Vec<u32>,
+    visited: Vec<bool>,
+    settled_cols: Vec<usize>,
+    heap: BinaryHeap<Reverse<(u64, u32)>>,
+    tile_min_price: Vec<u64>,
+    tile_unvisited: Vec<u16>,
+    sig_best_offset: Vec<i128>,
+    aug_col_gen: Vec<u32>,
+    aug_row_gen: Vec<u32>,
+    gen_counter: u32,
+}
+
+impl SapScratch {
+    fn new(prob: &ProblemData) -> Self {
+        let n = prob.n;
+        let num_tiles = prob.tiles.len();
+        Self {
+            dist: vec![u64::MAX; n],
+            pred_col: vec![UNASSIGNED; n],
+            visited: vec![false; n],
+            settled_cols: Vec::with_capacity(n),
+            heap: BinaryHeap::with_capacity(n * 2),
+            tile_min_price: vec![0u64; num_tiles],
+            tile_unvisited: vec![0u16; num_tiles],
+            sig_best_offset: vec![i128::MAX; prob.num_sigs],
+            aug_col_gen: vec![0u32; n],
+            aug_row_gen: vec![0u32; n],
+            gen_counter: 0,
+        }
+    }
+}
+
+/// Multi-source Lazy Bound-Edge Dijkstra shortest augmenting path with:
+/// - Batch GPU+CPU refresh of stale unassigned roots,
+/// - Exact 8x8 tile lower-bound + unvisited-count pruning (`sw > 0`),
+/// - Exact cost-signature dominance pruning (`sw == 0`),
+/// - Vertex-disjoint multi-path augmentation for all free columns settled at `final_dist`.
 ///
-/// Launches Dijkstra simultaneously from ALL currently unassigned rows so the shortest
-/// `(unassigned_row -> unassigned_col)` path across the entire image is matched first!
-/// This shrinks each search frontier by 10x-50x, keeps >99% of prices & caches untouched,
-/// and preserves 100% exact `eps`-complementary slackness and monotonically non-decreasing prices.
-/// Returns the matched root row index.
+/// Preserves 100% exact `eps`-complementary slackness and monotonically non-decreasing prices.
+/// Returns all matched root row indices (always non-empty).
 #[allow(clippy::too_many_arguments)]
 fn augment_epsilon_sap_multisource(
     prob: &ProblemData,
+    scanner: &mut HybridScanner,
     unassigned_rows: &[usize],
     eps: u64,
     prices: &mut [u64],
@@ -1240,26 +1898,47 @@ fn augment_epsilon_sap_multisource(
     col_to_row: &mut [u32],
     caches: &mut [RowCache],
     unassigned_cols: &[u32],
-    dist: &mut [u64],
-    pred_col: &mut [u32],
-    visited: &mut [bool],
-    settled_cols: &mut Vec<usize>,
-    heap: &mut BinaryHeap<Reverse<(u64, u32)>>,
-) -> usize {
-    dist.fill(u64::MAX);
-    visited.fill(false);
-    settled_cols.clear();
-    heap.clear();
+    scratch: &mut SapScratch,
+) -> Vec<usize> {
+    scratch.dist.fill(u64::MAX);
+    scratch.visited.fill(false);
+    scratch.settled_cols.clear();
+    scratch.heap.clear();
+    let mut min_price_global = 0u64;
+    if prob.spatial_weight == 0 {
+        scratch.sig_best_offset.fill(i128::MAX);
+    } else {
+        let w = prob.width;
+        min_price_global = u64::MAX;
+        for (tidx, t) in prob.tiles.iter().enumerate() {
+            let mut mp = u64::MAX;
+            for sy in (t.y0 as usize)..=(t.y1 as usize) {
+                let row_off = sy * w;
+                for sx in (t.x0 as usize)..=(t.x1 as usize) {
+                    let p = prices[row_off + sx];
+                    if p < mp {
+                        mp = p;
+                    }
+                }
+            }
+            if mp < min_price_global {
+                min_price_global = mp;
+            }
+            scratch.tile_min_price[tidx] = mp;
+            scratch.tile_unvisited[tidx] = t.count;
+        }
+        if min_price_global == u64::MAX {
+            min_price_global = 0;
+        }
+    }
 
-    // Ensure every unassigned root has an up-to-date RowCache and compute its exact u_root
-    let mut u_roots = Vec::with_capacity(unassigned_rows.len());
-    let mut best_free_dist = u64::MAX;
-
-    for (r_idx, &root) in unassigned_rows.iter().enumerate() {
+    // Batch-refresh any unassigned roots whose cache expired (uses GPU + all CPU cores!)
+    let mut stale_roots: Vec<u32> = Vec::new();
+    for &root in unassigned_rows {
         let mut need_refresh = !caches[root].valid;
-        let mut u_root = u64::MAX;
         if !need_refresh {
             let c = &caches[root];
+            let mut u_root = u64::MAX;
             for m in 0..K_TOP {
                 let cc = c.cols[m];
                 if cc != u32::MAX {
@@ -1274,16 +1953,26 @@ fn augment_epsilon_sap_multisource(
             }
         }
         if need_refresh {
-            caches[root] = prob.scan_row_topk(root, prices);
-            u_root = u64::MAX;
-            let c = &caches[root];
-            for m in 0..K_TOP {
-                let cc = c.cols[m];
-                if cc != u32::MAX {
-                    let v = c.costs[m] + prices[cc as usize];
-                    if v < u_root {
-                        u_root = v;
-                    }
+            stale_roots.push(root as u32);
+        }
+    }
+    if !stale_roots.is_empty() {
+        scanner.refill(prob, &stale_roots, prices, caches);
+    }
+
+    let mut u_roots = Vec::with_capacity(unassigned_rows.len());
+    let mut best_free_dist = u64::MAX;
+    let eps_window = if unassigned_cols.len() > 1 { eps } else { 0 };
+
+    for (r_idx, &root) in unassigned_rows.iter().enumerate() {
+        let c_root = caches[root];
+        let mut u_root = u64::MAX;
+        for m in 0..K_TOP {
+            let cc = c_root.cols[m];
+            if cc != u32::MAX {
+                let v = c_root.costs[m] + prices[cc as usize];
+                if v < u_root {
+                    u_root = v;
                 }
             }
         }
@@ -1295,10 +1984,11 @@ fn augment_epsilon_sap_multisource(
         for &fc in unassigned_cols {
             let j = fc as usize;
             let d = (prob.cost(root, j) + prices[j]).saturating_sub(u_root);
-            if d < dist[j] && d <= best_free_dist {
-                dist[j] = d;
-                pred_col[j] = pred_root_tag;
-                heap.push(Reverse((d, fc)));
+            let relax_limit = best_free_dist.saturating_add(eps_window);
+            if d < scratch.dist[j] && d <= relax_limit {
+                scratch.dist[j] = d;
+                scratch.pred_col[j] = pred_root_tag;
+                scratch.heap.push(Reverse((d, fc)));
                 if d < best_free_dist {
                     best_free_dist = d;
                 }
@@ -1306,7 +1996,6 @@ fn augment_epsilon_sap_multisource(
         }
 
         // Relax root's 12 cached edges immediately, defer full scan to `bound - u_root`
-        let c_root = caches[root];
         for m in 0..K_TOP {
             let cc = c_root.cols[m];
             if cc == u32::MAX {
@@ -1314,35 +2003,92 @@ fn augment_epsilon_sap_multisource(
             }
             let j = cc as usize;
             let d = (c_root.costs[m] + prices[j]).saturating_sub(u_root);
-            if d < dist[j] && d <= best_free_dist {
-                dist[j] = d;
-                pred_col[j] = pred_root_tag;
-                heap.push(Reverse((d, cc)));
+            let relax_limit = best_free_dist.saturating_add(eps_window);
+            if d < scratch.dist[j] && d <= relax_limit {
+                scratch.dist[j] = d;
+                scratch.pred_col[j] = pred_root_tag;
+                scratch.heap.push(Reverse((d, cc)));
                 if col_to_row[j] == UNASSIGNED && d < best_free_dist {
                     best_free_dist = d;
                 }
             }
         }
         let root_defer_d = c_root.bound.saturating_sub(u_root);
-        if root_defer_d < best_free_dist {
-            heap.push(Reverse((
+        if root_defer_d < best_free_dist.saturating_add(eps_window) {
+            scratch.heap.push(Reverse((
                 root_defer_d,
                 DEFERRED_BIT | ROOT_BIT | (r_idx as u32),
             )));
         }
     }
 
-    let free_col: usize;
-    let final_dist: u64;
+    let mut found_free_cols: Vec<usize> = Vec::with_capacity(unassigned_cols.len().min(64));
+    let mut final_dist: Option<u64> = None;
+    let mut post_first_pops: usize = 0;
+    let max_post_first_pops: usize = if eps_window > 0 { 256 } else { 0 };
+    let w = prob.width;
+    let tiles_w = prob.tiles_w;
+    let has_tiles = prob.spatial_weight > 0;
 
     loop {
-        let Some(Reverse((best_d, token))) = heap.pop() else {
-            unreachable!("SAP heap exhausted without finding unassigned column");
+        let Some(Reverse((best_d, token))) = scratch.heap.pop() else {
+            break;
         };
+
+        if let Some(fd) = final_dist {
+            let stop_dist = fd.saturating_add(eps_window);
+            if best_d > stop_dist || found_free_cols.len() >= unassigned_cols.len() {
+                break;
+            }
+            // Collect additional free columns already reached within `[fd, fd + eps]`
+            // (provably preserves exact eps-CS for all vertex-disjoint shortest paths!)
+            if (token & DEFERRED_BIT) == 0 {
+                let best_j = token as usize;
+                if !scratch.visited[best_j] && best_d == scratch.dist[best_j] {
+                    scratch.visited[best_j] = true;
+                    if has_tiles {
+                        let tidx =
+                            ((best_j / w) >> TILE_SHIFT) * tiles_w + ((best_j % w) >> TILE_SHIFT);
+                        scratch.tile_unvisited[tidx] =
+                            scratch.tile_unvisited[tidx].saturating_sub(1);
+                    }
+                    if col_to_row[best_j] == UNASSIGNED {
+                        found_free_cols.push(best_j);
+                    } else if post_first_pops < max_post_first_pops {
+                        // Lightly expand cached edges only (zero full scans) to catch adjacent free cols
+                        post_first_pops += 1;
+                        let row = col_to_row[best_j] as usize;
+                        let u_row =
+                            tight_row_potential(prob, row, best_j, eps, prices, &caches[row]);
+                        let c = caches[row];
+                        if c.valid {
+                            for m in 0..K_TOP {
+                                let cc = c.cols[m];
+                                if cc == u32::MAX {
+                                    break;
+                                }
+                                let j = cc as usize;
+                                if scratch.visited[j] {
+                                    continue;
+                                }
+                                let val = c.costs[m] + prices[j];
+                                let cand = best_d + val.saturating_sub(u_row);
+                                if cand < scratch.dist[j] && cand <= stop_dist {
+                                    scratch.dist[j] = cand;
+                                    scratch.pred_col[j] = best_j as u32;
+                                    scratch.heap.push(Reverse((cand, cc)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         // Deferred full-row expansion token
         if (token & DEFERRED_BIT) != 0 {
-            if best_d >= best_free_dist {
+            if best_d >= best_free_dist.saturating_add(eps_window) {
                 continue;
             }
             if (token & ROOT_BIT) != 0 {
@@ -1356,16 +2102,21 @@ fn augment_epsilon_sap_multisource(
                     u_roots[r_idx],
                     prices,
                     col_to_row,
-                    visited,
-                    dist,
-                    pred_col,
-                    heap,
+                    &scratch.visited,
+                    &scratch.tile_min_price,
+                    &scratch.tile_unvisited,
+                    min_price_global,
+                    &mut scratch.sig_best_offset,
+                    &mut scratch.dist,
+                    &mut scratch.pred_col,
+                    &mut scratch.heap,
                     &mut best_free_dist,
+                    eps_window,
                 );
             } else {
                 let raw = (token & INDEX_MASK) as usize;
                 let row = col_to_row[raw] as usize;
-                let base_d = dist[raw];
+                let base_d = scratch.dist[raw];
                 let u_row = tight_row_potential(prob, row, raw, eps, prices, &caches[row]);
                 relax_row_full(
                     prob,
@@ -1375,34 +2126,54 @@ fn augment_epsilon_sap_multisource(
                     u_row,
                     prices,
                     col_to_row,
-                    visited,
-                    dist,
-                    pred_col,
-                    heap,
+                    &scratch.visited,
+                    &scratch.tile_min_price,
+                    &scratch.tile_unvisited,
+                    min_price_global,
+                    &mut scratch.sig_best_offset,
+                    &mut scratch.dist,
+                    &mut scratch.pred_col,
+                    &mut scratch.heap,
                     &mut best_free_dist,
+                    eps_window,
                 );
             }
             continue;
         }
 
         let best_j = token as usize;
-        if visited[best_j] || best_d > dist[best_j] {
+        if scratch.visited[best_j] || best_d > scratch.dist[best_j] {
             continue;
         }
-        visited[best_j] = true;
+        scratch.visited[best_j] = true;
+        if has_tiles {
+            let tidx = ((best_j / w) >> TILE_SHIFT) * tiles_w + ((best_j % w) >> TILE_SHIFT);
+            scratch.tile_unvisited[tidx] = scratch.tile_unvisited[tidx].saturating_sub(1);
+        }
 
         if col_to_row[best_j] == UNASSIGNED {
-            free_col = best_j;
-            final_dist = best_d;
-            break;
+            final_dist = Some(best_d);
+            best_free_dist = best_d;
+            found_free_cols.push(best_j);
+            continue;
         }
 
-        settled_cols.push(best_j);
+        scratch.settled_cols.push(best_j);
         let row = col_to_row[best_j] as usize;
         let u_row = tight_row_potential(prob, row, best_j, eps, prices, &caches[row]);
-        let slack_budget = best_free_dist.saturating_sub(best_d);
+        let mut relax_limit = best_free_dist.saturating_add(eps_window);
+        let slack_budget = relax_limit.saturating_sub(best_d);
         if slack_budget == 0 {
             continue;
+        }
+
+        // Exact cost-signature dominance check before expanding when sw == 0
+        if !has_tiles {
+            let sig = prob.row_sig_id[row] as usize;
+            let offset = (best_d as i128) - (u_row as i128);
+            if offset >= scratch.sig_best_offset[sig] {
+                continue;
+            }
         }
 
         let c = caches[row];
@@ -1413,38 +2184,42 @@ fn augment_epsilon_sap_multisource(
                     break;
                 }
                 let j = cc as usize;
-                if visited[j] {
+                if scratch.visited[j] {
                     continue;
                 }
                 let val = c.costs[m] + prices[j];
                 let cand = best_d + val.saturating_sub(u_row);
-                if cand < dist[j] && cand <= best_free_dist {
-                    dist[j] = cand;
-                    pred_col[j] = best_j as u32;
-                    heap.push(Reverse((cand, cc)));
+                if cand < scratch.dist[j] && cand <= relax_limit {
+                    scratch.dist[j] = cand;
+                    scratch.pred_col[j] = best_j as u32;
+                    scratch.heap.push(Reverse((cand, cc)));
                     if col_to_row[j] == UNASSIGNED && cand < best_free_dist {
                         best_free_dist = cand;
+                        relax_limit = best_free_dist.saturating_add(eps_window);
                     }
                 }
             }
             let defer_d = best_d.saturating_add(c.bound.saturating_sub(u_row));
-            if defer_d < best_free_dist {
-                heap.push(Reverse((defer_d, DEFERRED_BIT | (best_j as u32))));
+            if defer_d < relax_limit {
+                scratch
+                    .heap
+                    .push(Reverse((defer_d, DEFERRED_BIT | (best_j as u32))));
             }
         } else {
             for &fc in unassigned_cols {
                 let j = fc as usize;
-                if visited[j] {
+                if scratch.visited[j] {
                     continue;
                 }
                 let val = prob.cost(row, j) + prices[j];
                 let cand = best_d + val.saturating_sub(u_row);
-                if cand < dist[j] && cand <= best_free_dist {
-                    dist[j] = cand;
-                    pred_col[j] = best_j as u32;
-                    heap.push(Reverse((cand, fc)));
+                if cand < scratch.dist[j] && cand <= relax_limit {
+                    scratch.dist[j] = cand;
+                    scratch.pred_col[j] = best_j as u32;
+                    scratch.heap.push(Reverse((cand, fc)));
                     if cand < best_free_dist {
                         best_free_dist = cand;
+                        relax_limit = best_free_dist.saturating_add(eps_window);
                     }
                 }
             }
@@ -1456,38 +2231,84 @@ fn augment_epsilon_sap_multisource(
                 u_row,
                 prices,
                 col_to_row,
-                visited,
-                dist,
-                pred_col,
-                heap,
+                &scratch.visited,
+                &scratch.tile_min_price,
+                &scratch.tile_unvisited,
+                min_price_global,
+                &mut scratch.sig_best_offset,
+                &mut scratch.dist,
+                &mut scratch.pred_col,
+                &mut scratch.heap,
                 &mut best_free_dist,
+                eps_window,
             );
         }
     }
 
+    let final_dist = final_dist.expect("SAP heap exhausted without finding unassigned column");
+
     // Update dual prices ONLY for settled columns with dist[j] < final_dist (strictly increasing!)
-    for &j in settled_cols.iter() {
-        let d = dist[j];
+    for &j in scratch.settled_cols.iter() {
+        let d = scratch.dist[j];
         if d < final_dist {
             prices[j] += final_dist - d;
         }
     }
 
-    // Augment along predecessor chain from `free_col` back to the winning `root`
-    let mut cur_col = free_col;
-    loop {
-        let prev = pred_col[cur_col];
-        if (prev & ROOT_BIT) != 0 {
-            let winning_root = (prev & INDEX_MASK) as usize;
-            row_to_col[winning_root] = cur_col as u32;
-            col_to_row[cur_col] = winning_root as u32;
-            return winning_root;
-        }
-        let owner_row = col_to_row[prev as usize] as usize;
-        row_to_col[owner_row] = cur_col as u32;
-        col_to_row[cur_col] = owner_row as u32;
-        cur_col = prev as usize;
+    // Augment ALL vertex-disjoint shortest paths reaching `found_free_cols` at `final_dist`
+    scratch.gen_counter = scratch.gen_counter.wrapping_add(1);
+    if scratch.gen_counter == 0 {
+        scratch.aug_col_gen.fill(0);
+        scratch.aug_row_gen.fill(0);
+        scratch.gen_counter = 1;
     }
+    let aug_gen = scratch.gen_counter;
+    let mut matched_roots = Vec::with_capacity(found_free_cols.len());
+
+    for free_col in found_free_cols {
+        // Dry-run check that path is vertex-disjoint from previously augmented paths in this wave
+        let mut disjoint = true;
+        let mut cur_col = free_col;
+        loop {
+            if scratch.aug_col_gen[cur_col] == aug_gen {
+                disjoint = false;
+                break;
+            }
+            let prev = scratch.pred_col[cur_col];
+            if (prev & ROOT_BIT) != 0 {
+                let winning_root = (prev & INDEX_MASK) as usize;
+                if scratch.aug_row_gen[winning_root] == aug_gen {
+                    disjoint = false;
+                }
+                break;
+            }
+            cur_col = prev as usize;
+        }
+        if !disjoint {
+            continue;
+        }
+
+        // Apply augmentation and mark vertices used
+        let mut cur_col = free_col;
+        loop {
+            scratch.aug_col_gen[cur_col] = aug_gen;
+            let prev = scratch.pred_col[cur_col];
+            if (prev & ROOT_BIT) != 0 {
+                let winning_root = (prev & INDEX_MASK) as usize;
+                scratch.aug_row_gen[winning_root] = aug_gen;
+                row_to_col[winning_root] = cur_col as u32;
+                col_to_row[cur_col] = winning_root as u32;
+                matched_roots.push(winning_root);
+                break;
+            }
+            let owner_row = col_to_row[prev as usize] as usize;
+            row_to_col[owner_row] = cur_col as u32;
+            col_to_row[cur_col] = owner_row as u32;
+            cur_col = prev as usize;
+        }
+    }
+
+    matched_roots
 }
 
 // ============================================================================
@@ -1674,10 +2495,11 @@ fn solve_with_scanner<S: ProgressSink>(
     let spread_max = max_eff_id.saturating_sub(min_eff_id);
     let spread_avg = ((sum_eff_id / n as u128) as u64).saturating_sub(min_eff_id);
 
-    // In FastVideo mode, stop at a visually-exact epsilon (~0.01% of full color cost, <4/255 RGB)
-    // to skip the final tie-breaking phases on flat/bimodal video regions.
+    // In FastVideo mode, stop at visually-exact precision (~<8/255 max RGB diff, avg <1.5/255)
+    // to skip expensive final tie-breaking phases on flat/bimodal video regions.
+    // ExactOptimal always uses eps = 1 (provably exact optimal bijection).
     let min_eps = if fast_video {
-        (spread_max / 4_000).clamp(1, 5_000)
+        (spread_max / 1_500).clamp(1, 50_000)
     } else {
         1
     };
@@ -1704,12 +2526,8 @@ fn solve_with_scanner<S: ProgressSink>(
     let mut ready_queue: Vec<u32> = Vec::with_capacity(n);
     let mut needs_scan: Vec<u32> = Vec::with_capacity(n);
 
-    // Reusable scratch buffers for Lazy Bound-Edge AUCTION-SAP
-    let mut sap_dist = vec![0u64; n];
-    let mut sap_pred = vec![UNASSIGNED; n];
-    let mut sap_visited = vec![false; n];
-    let mut sap_settled = Vec::with_capacity(n);
-    let mut sap_heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(n * 2);
+    // Reusable scratch buffers for Lazy Bound-Edge Multi-Augmenting AUCTION-SAP
+    let mut sap_scratch = SapScratch::new(prob);
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut last_preview_time = std::time::Instant::now();
@@ -1821,6 +2639,9 @@ fn solve_with_scanner<S: ProgressSink>(
         let mut unassigned_count = initial_unassigned;
         let mut rounds_without_drop: usize = 0;
         let mut best_unassigned = unassigned_count;
+        let mut sap_burst_size: usize = if fast_video { 1 } else { 2 };
+        let mut last_post_sap_unassigned: usize = usize::MAX;
+        let mut sap_stale_refreshed = false;
 
         while unassigned_count > 0 {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1924,75 +2745,96 @@ fn solve_with_scanner<S: ProgressSink>(
                     let early_tail_cap = (n / 1024).clamp(8, 48);
                     let early_advance = (unassigned_count <= 4 && rounds_without_drop >= 6)
                         || (unassigned_count <= early_tail_cap && rounds_without_drop >= 14)
-                        || (unassigned_count <= early_tail_cap * 3 && rounds_without_drop >= 40);
+                        || (unassigned_count <= early_tail_cap * 3 && rounds_without_drop >= 40)
+                        || (prob.spatial_weight == 0
+                            && unassigned_count <= n / 16
+                            && rounds_without_drop >= 12)
+                        || (fast_video && unassigned_count <= n / 32 && rounds_without_drop >= 24);
                     if early_advance {
                         break;
                     }
                 } else {
-                    let trigger_sap = if fast_video {
-                        (unassigned_count <= 32 && rounds_without_drop >= 4)
-                            || (unassigned_count <= 128 && rounds_without_drop >= 10)
-                            || (unassigned_count <= 512 && rounds_without_drop >= 24)
-                            || (rounds_without_drop >= 40 && unassigned_count <= n / 8)
+                    let trigger_sap = if prob.spatial_weight == 0 {
+                        // With exact cost-signature dominance pruning, SAP is ~6ms/call on sw==0,
+                        // orders of magnitude faster than symmetric price wars in Auction!
+                        (unassigned_count <= 64 && rounds_without_drop >= 3)
+                            || (unassigned_count <= 256 && rounds_without_drop >= 6)
+                            || (rounds_without_drop >= 14 && unassigned_count <= n / 4)
+                    } else if fast_video {
+                        (unassigned_count <= 16 && rounds_without_drop >= 10)
+                            || (unassigned_count <= 64 && rounds_without_drop >= 18)
+                            || (unassigned_count <= 256 && rounds_without_drop >= 32)
+                            || (rounds_without_drop >= 60 && unassigned_count <= n / 8)
                     } else {
-                        (unassigned_count <= 8 && rounds_without_drop >= 6)
-                            || (unassigned_count <= 32 && rounds_without_drop >= 16)
-                            || (unassigned_count <= 128 && rounds_without_drop >= 40)
+                        (unassigned_count <= 8 && rounds_without_drop >= 8)
+                            || (unassigned_count <= 32 && rounds_without_drop >= 20)
+                            || (unassigned_count <= 128 && rounds_without_drop >= 45)
                             || (rounds_without_drop >= 100 && unassigned_count <= n / 16)
                     };
 
                     if trigger_sap {
-                        // Refresh any stale RowCaches in ONE blazing-fast GPU+CPU batch so
-                        // Lazy Bound-Edge Dijkstra runs almost entirely on tight cached edges!
-                        let stale_rows: Vec<u32> = {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                (0..n)
-                                    .into_par_iter()
-                                    .filter_map(|r| {
-                                        let c = &caches[r];
-                                        if !c.valid {
-                                            return Some(r as u32);
-                                        }
-                                        let col = row_to_col[r];
-                                        if col == UNASSIGNED {
-                                            return Some(r as u32);
-                                        }
-                                        let cur_val =
-                                            prob.cost(r, col as usize) + prices[col as usize];
-                                        if c.bound <= cur_val {
-                                            Some(r as u32)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect()
+                        // Refresh stale RowCaches in ONE GPU+CPU batch before first SAP burst
+                        if !sap_stale_refreshed {
+                            let stale_rows: Vec<u32> = {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    (0..n)
+                                        .into_par_iter()
+                                        .filter_map(|r| {
+                                            let c = &caches[r];
+                                            if !c.valid {
+                                                return Some(r as u32);
+                                            }
+                                            let col = row_to_col[r];
+                                            if col == UNASSIGNED {
+                                                return Some(r as u32);
+                                            }
+                                            let cur_val =
+                                                prob.cost(r, col as usize) + prices[col as usize];
+                                            if c.bound <= cur_val {
+                                                Some(r as u32)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect()
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    (0..n)
+                                        .filter_map(|r| {
+                                            let c = &caches[r];
+                                            if !c.valid {
+                                                return Some(r as u32);
+                                            }
+                                            let col = row_to_col[r];
+                                            if col == UNASSIGNED {
+                                                return Some(r as u32);
+                                            }
+                                            let cur_val =
+                                                prob.cost(r, col as usize) + prices[col as usize];
+                                            if c.bound <= cur_val {
+                                                Some(r as u32)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect()
+                                }
+                            };
+                            if !stale_rows.is_empty() {
+                                scanner.refill(prob, &stale_rows, &prices, &mut caches);
                             }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                (0..n)
-                                    .filter_map(|r| {
-                                        let c = &caches[r];
-                                        if !c.valid {
-                                            return Some(r as u32);
-                                        }
-                                        let col = row_to_col[r];
-                                        if col == UNASSIGNED {
-                                            return Some(r as u32);
-                                        }
-                                        let cur_val =
-                                            prob.cost(r, col as usize) + prices[col as usize];
-                                        if c.bound <= cur_val {
-                                            Some(r as u32)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect()
-                            }
-                        };
-                        if !stale_rows.is_empty() {
-                            scanner.refill(prob, &stale_rows, &prices, &mut caches);
+                            sap_stale_refreshed = true;
+                        }
+
+                        // If Auction made progress since the last SAP burst, keep bursts small so
+                        // GPU+CPU Auction immediately finishes unlocked rows! If Auction stayed
+                        // stuck at the same count, ramp the burst size to finish cleanly.
+                        if unassigned_count < last_post_sap_unassigned {
+                            sap_burst_size = if fast_video { 1 } else { 2 };
+                        } else {
+                            sap_burst_size = (sap_burst_size * 2).min(8);
                         }
 
                         let mut unassigned_rows: Vec<usize> =
@@ -2003,13 +2845,22 @@ fn solve_with_scanner<S: ProgressSink>(
                             .map(|c| c as u32)
                             .collect();
 
-                        while !unassigned_rows.is_empty() {
+                        let burst_target = if prob.spatial_weight == 0 || unassigned_rows.len() <= 4
+                        {
+                            unassigned_rows.len()
+                        } else {
+                            sap_burst_size
+                        };
+
+                        let mut sap_waves = 0usize;
+                        while !unassigned_rows.is_empty() && sap_waves < burst_target {
                             #[cfg(not(target_arch = "wasm32"))]
                             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                                 return None;
                             }
-                            let matched_root = augment_epsilon_sap_multisource(
+                            let matched_roots = augment_epsilon_sap_multisource(
                                 prob,
+                                scanner,
                                 &unassigned_rows,
                                 eps,
                                 &mut prices,
@@ -2017,13 +2868,15 @@ fn solve_with_scanner<S: ProgressSink>(
                                 &mut col_to_row,
                                 &mut caches,
                                 &unassigned_cols,
-                                &mut sap_dist,
-                                &mut sap_pred,
-                                &mut sap_visited,
-                                &mut sap_settled,
-                                &mut sap_heap,
+                                &mut sap_scratch,
                             );
-                            unassigned_rows.retain(|&r| r != matched_root);
+                            sap_waves += 1;
+                            if matched_roots.len() == 1 {
+                                let mr = matched_roots[0];
+                                unassigned_rows.retain(|&r| r != mr);
+                            } else {
+                                unassigned_rows.retain(|r| row_to_col[*r] == UNASSIGNED);
+                            }
                             unassigned_cols.retain(|&c| col_to_row[c as usize] == UNASSIGNED);
 
                             let sap_done_frac =
@@ -2036,9 +2889,23 @@ fn solve_with_scanner<S: ProgressSink>(
                                 tx.send(ProgressMsg::Progress(p));
                             }
                         }
+
+                        // Hand remaining rows straight back to GPU+CPU Auction! Because SAP just
+                        // lifted the dual price barrier in one jump, Auction can now match dozens
+                        // of remaining rows in milliseconds instead of running N sequential Dijkstras.
                         ready_queue.clear();
                         needs_scan.clear();
-                        unassigned_count = 0;
+                        unassigned_count = unassigned_rows.len();
+                        last_post_sap_unassigned = unassigned_count;
+                        best_unassigned = unassigned_count;
+                        rounds_without_drop = 0;
+                        for r in unassigned_rows {
+                            if caches[r].valid {
+                                ready_queue.push(r as u32);
+                            } else {
+                                needs_scan.push(r as u32);
+                            }
+                        }
                     }
                 }
             }
@@ -2137,13 +3004,14 @@ fn solve_with_scanner<S: ProgressSink>(
 }
 
 /// Reusable hybrid GPU + multi-core CPU solver session for multi-frame video generation.
-/// Compiles the WGSL compute pipeline and allocates GPU buffers once, then reuses them
-/// (along with the live GPU/CPU auto-balancer ratio and optional warm-start state) across all frames.
+/// Compiles or shares the WGSL compute pipeline once and reuses GPU buffers, the live GPU/CPU
+/// auto-balancer ratio, and optional warm-start state across consecutive frames.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OptimalFastSession {
     width: u32,
     height: u32,
     gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>,
+    shared_gpu: Option<Arc<SharedGpuEngine>>,
     scanner: Option<HybridScanner>,
     warm_state: VideoWarmState,
 }
@@ -2158,18 +3026,28 @@ impl ProgressSink for NoopSink {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl OptimalFastSession {
-    pub fn new(width: u32, height: u32, gpu_ctx: Option<(wgpu::Device, wgpu::Queue)>) -> Self {
+    pub fn from_shared_gpu(
+        width: u32,
+        height: u32,
+        shared_gpu: Option<Arc<SharedGpuEngine>>,
+    ) -> Self {
         Self {
             width,
             height,
-            gpu_ctx,
+            gpu_ctx: None,
+            shared_gpu,
             scanner: None,
             warm_state: VideoWarmState::default(),
         }
     }
 
+    pub fn reset_warm_state(&mut self) {
+        self.warm_state.prices.clear();
+        self.warm_state.row_to_col.clear();
+    }
+
     pub fn is_using_gpu(&self) -> bool {
-        self.scanner.as_ref().is_some_and(HybridScanner::has_gpu)
+        self.scanner.as_ref().is_some_and(HybridScanner::has_gpu) || self.shared_gpu.is_some()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2181,11 +3059,51 @@ impl OptimalFastSession {
         proximity_importance: i64,
         mode: VideoSolverMode,
         chain_frames: bool,
+        bad_apple_mode: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Option<Vec<usize>> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        // Bad Apple mode (brightness-only) with proximity == 0:
+        // 1D quadratic optimal transport is globally exact via brightness + Morton sorting in <1ms!
+        if bad_apple_mode && proximity_importance <= 0 {
+            return Some(solve_brightness_exact_zero_prox(
+                source_pixels,
+                target_pixels,
+                self.width,
+                self.height,
+            ));
+        }
+
+        // In Bad Apple mode with proximity > 0, convert solver inputs to perceived Rec.601 luma
+        // (l, l, l) so color_cost = 3 * (tl - sl)^2 * w on both CPU and GPU while the caller
+        // renders every output pixel with the original full-color source image pixels!
+        let (luma_src, luma_tgt);
+        let (eff_src, eff_tgt) = if bad_apple_mode {
+            luma_src = source_pixels
+                .iter()
+                .map(|&(r, g, b)| {
+                    let l = rgb_to_luma_u8(r, g, b);
+                    (l, l, l)
+                })
+                .collect::<Vec<_>>();
+            luma_tgt = target_pixels
+                .iter()
+                .map(|&(r, g, b)| {
+                    let l = rgb_to_luma_u8(r, g, b);
+                    (l, l, l)
+                })
+                .collect::<Vec<_>>();
+            (luma_src.as_slice(), luma_tgt.as_slice())
+        } else {
+            (source_pixels, target_pixels)
+        };
+
         let prob = ProblemData::new(
-            source_pixels,
-            target_pixels,
+            eff_src,
+            eff_tgt,
             weights,
             self.width,
             self.height,
@@ -2193,6 +3111,11 @@ impl OptimalFastSession {
         );
         if let Some(scanner) = self.scanner.as_mut() {
             scanner.update_problem(&prob);
+        } else if self.shared_gpu.is_some() {
+            self.scanner = Some(HybridScanner::from_shared_engine(
+                &prob,
+                self.shared_gpu.as_deref(),
+            ));
         } else {
             self.scanner = Some(HybridScanner::new(&prob, self.gpu_ctx.clone()));
         }
@@ -2201,7 +3124,7 @@ impl OptimalFastSession {
         let fast_video = mode == VideoSolverMode::FastVideo;
         let result = solve_with_scanner(
             &prob,
-            source_pixels,
+            eff_src,
             self.width,
             scanner,
             &mut sink,
@@ -2489,6 +3412,58 @@ mod tests {
             solve_optimal_fast(&src, &tgt, &weights, sidelen, 0, &mut NullSink, None, None)
                 .unwrap();
         verify_bijection(&assign, n);
+    }
+
+    #[test]
+    fn bad_apple_brightness_zero_prox_is_globally_optimal() {
+        let (w, h) = (16u32, 12u32);
+        let n = (w * h) as usize;
+        let mut rng = frand::Rand::with_seed(12345);
+        let src: Vec<(u8, u8, u8)> = (0..n)
+            .map(|_| {
+                (
+                    rng.gen_range(0..256u32) as u8,
+                    rng.gen_range(0..256u32) as u8,
+                    rng.gen_range(0..256u32) as u8,
+                )
+            })
+            .collect();
+        let tgt: Vec<(u8, u8, u8)> = (0..n)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (0, 0, 0)
+                } else {
+                    (255, 255, 255)
+                }
+            })
+            .collect();
+
+        let assign = solve_brightness_exact_zero_prox(&src, &tgt, w, h);
+        verify_bijection(&assign, n);
+
+        // By the rearrangement inequality, no pairwise swap can strictly reduce squared luma error
+        let luma_err = |a: &[usize]| -> u128 {
+            a.iter()
+                .enumerate()
+                .map(|(t, &s)| {
+                    let tl = rgb_to_luma_key(tgt[t].0, tgt[t].1, tgt[t].2) as i128;
+                    let sl = rgb_to_luma_key(src[s].0, src[s].1, src[s].2) as i128;
+                    let d = tl - sl;
+                    (d * d) as u128
+                })
+                .sum()
+        };
+        let opt_err = luma_err(&assign);
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mut swapped = assign.clone();
+                swapped.swap(i, j);
+                assert!(
+                    luma_err(&swapped) >= opt_err,
+                    "found better swap ({i}, {j}) than 1D brightness OT"
+                );
+            }
+        }
     }
 
     #[test]
