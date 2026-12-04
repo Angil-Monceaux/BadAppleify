@@ -4,7 +4,7 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -26,17 +26,21 @@ pub enum VideoQuality {
     High,
     VeryHigh,
     Ultra,
+    Super384,
+    Max512,
     Custom,
 }
 
 impl VideoQuality {
     pub fn label(self) -> &'static str {
         match self {
-            VideoQuality::Low => "low (64x64 - fastest)",
-            VideoQuality::Medium => "medium (96x96)",
-            VideoQuality::High => "high (128x128 - recommended)",
-            VideoQuality::VeryHigh => "very high (192x192)",
-            VideoQuality::Ultra => "ultra (256x256 - max detail)",
+            VideoQuality::Low => "low (64 - fastest)",
+            VideoQuality::Medium => "medium (96)",
+            VideoQuality::High => "high (128)",
+            VideoQuality::VeryHigh => "very high (192)",
+            VideoQuality::Ultra => "ultra (256)",
+            VideoQuality::Super384 => "super (384)",
+            VideoQuality::Max512 => "max (512)",
             VideoQuality::Custom => "custom",
         }
     }
@@ -48,6 +52,8 @@ impl VideoQuality {
             VideoQuality::High => Some(128),
             VideoQuality::VeryHigh => Some(192),
             VideoQuality::Ultra => Some(256),
+            VideoQuality::Super384 => Some(384),
+            VideoQuality::Max512 => Some(512),
             VideoQuality::Custom => None,
         }
     }
@@ -59,6 +65,8 @@ impl VideoQuality {
             128 => VideoQuality::High,
             192 => VideoQuality::VeryHigh,
             256 => VideoQuality::Ultra,
+            384 => VideoQuality::Super384,
+            512 => VideoQuality::Max512,
             _ => VideoQuality::Custom,
         }
     }
@@ -83,7 +91,7 @@ impl VideoFraming {
     }
 
     pub fn grid_dims(self, sidelen: u32, video_w: u32, video_h: u32) -> (u32, u32) {
-        let s = sidelen.clamp(32, 256);
+        let s = sidelen.clamp(32, 1024);
         match self {
             VideoFraming::NativeAspect if video_w > 0 && video_h > 0 => {
                 scale_dims_to_max(video_w, video_h, s, 16)
@@ -270,6 +278,7 @@ pub struct VideoJobConfig {
     pub framing: VideoFraming,
     pub frame_range: FrameRange,
     pub include_audio: bool,
+    pub desktop_friendly: Arc<AtomicBool>,
 }
 
 pub struct GeneratedVideo {
@@ -288,17 +297,25 @@ pub struct GeneratedVideo {
 
 pub enum VideoProgressMsg {
     Status(String),
+    LiveMp4Path(PathBuf),
     Probed {
         path: PathBuf,
         info: Result<VideoInfo, String>,
     },
     FrameSolved {
         frame_index: u32,
+        backlog_frames: u32,
         total_expected: Option<u32>,
         source_frame_number: u32,
         preview_width: u32,
         preview_height: u32,
         preview_rgb: Vec<u8>,
+        using_gpu: bool,
+        avg_ms_per_frame: f32,
+    },
+    BacklogUpdate {
+        backlog_frames: u32,
+        total_expected: Option<u32>,
         using_gpu: bool,
         avg_ms_per_frame: f32,
     },
@@ -364,6 +381,103 @@ fn configure_cmd(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let _ = cmd;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HwH264Encoder {
+    Nvenc,
+    VideoToolboxQ,
+    VideoToolboxBitrate,
+    Amf,
+    Qsv,
+    Libx264,
+}
+
+impl HwH264Encoder {
+    fn tag(self) -> &'static str {
+        match self {
+            HwH264Encoder::Nvenc => " + NVENC",
+            HwH264Encoder::VideoToolboxQ | HwH264Encoder::VideoToolboxBitrate => " + VideoToolbox",
+            HwH264Encoder::Amf => " + AMF",
+            HwH264Encoder::Qsv => " + QSV",
+            HwH264Encoder::Libx264 => "",
+        }
+    }
+
+    fn codec_args(self) -> &'static [&'static str] {
+        match self {
+            HwH264Encoder::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                "18",
+                "-b:v",
+                "0",
+            ],
+            HwH264Encoder::VideoToolboxQ => {
+                &["-c:v", "h264_videotoolbox", "-q:v", "65", "-allow_sw", "1"]
+            }
+            HwH264Encoder::VideoToolboxBitrate => {
+                &["-c:v", "h264_videotoolbox", "-b:v", "12M", "-allow_sw", "1"]
+            }
+            HwH264Encoder::Amf => &[
+                "-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p",
+                "18",
+            ],
+            HwH264Encoder::Qsv => &["-c:v", "h264_qsv", "-global_quality", "18"],
+            HwH264Encoder::Libx264 => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"],
+        }
+    }
+}
+
+fn probe_h264_encoder(ffmpeg: &Path, encoder: HwH264Encoder) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    configure_cmd(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=64x64:d=0.04",
+        "-frames:v",
+        "1",
+    ])
+    .args(encoder.codec_args())
+    .args(["-pix_fmt", "yuv420p", "-f", "null", "-"])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// Probes once for the best working hardware H.264 encoder on this OS/GPU
+/// (VideoToolbox on macOS, NVENC/AMF/QSV on Windows, NVENC on Linux), with libx264 fallback.
+fn detect_hw_h264_encoder(ffmpeg: &Path) -> HwH264Encoder {
+    static HW_ENC: OnceLock<HwH264Encoder> = OnceLock::new();
+    *HW_ENC.get_or_init(|| {
+        let candidates: &[HwH264Encoder] = if cfg!(target_os = "macos") {
+            &[
+                HwH264Encoder::VideoToolboxQ,
+                HwH264Encoder::VideoToolboxBitrate,
+            ]
+        } else if cfg!(target_os = "windows") {
+            &[HwH264Encoder::Nvenc, HwH264Encoder::Amf, HwH264Encoder::Qsv]
+        } else {
+            &[HwH264Encoder::Nvenc]
+        };
+        for &enc in candidates {
+            if probe_h264_encoder(ffmpeg, enc) {
+                return enc;
+            }
+        }
+        HwH264Encoder::Libx264
+    })
 }
 
 fn ffmpeg_exe_name() -> &'static str {
@@ -884,7 +998,11 @@ fn run_video_generation(
         .collect();
     let weights = vec![255i64; n_pixels];
     let avg_side = ((grid_w * grid_h) as f32).sqrt();
-    let scaled_prox = (config.proximity_importance as f32 / (avg_side / 128.0)) as i64;
+    let scaled_prox = if config.proximity_importance <= 0 {
+        0
+    } else {
+        ((config.proximity_importance as f32 / (avg_side / 128.0)).round() as i64).max(1)
+    };
 
     // Build decoder filter chain
     let framing_vf = config.framing.ffmpeg_filter(grid_w, grid_h);
@@ -967,17 +1085,20 @@ fn run_video_generation(
         enc_cmd.args(["-map", "0:v:0"]);
     }
 
-    enc_cmd.args([
-        "-vf", &out_scale, "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt",
-        "yuv420p",
-    ]);
+    let hw_enc = detect_hw_h264_encoder(&ffmpeg);
+    enc_cmd
+        .args(["-vf", &out_scale])
+        .args(hw_enc.codec_args())
+        .args(["-g", "60", "-pix_fmt", "yuv420p"]);
 
     if use_audio {
         enc_cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
     }
 
+    // Fragmented MP4 (+frag_keyframe+empty_moov+default_base_moof) has zero speed cost and
+    // flushes playable fragments every 60 frames (~2s), allowing live mid-render preview!
     enc_cmd
-        .args(["-movflags", "+faststart"])
+        .args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof"])
         .arg(&mp4_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -986,6 +1107,7 @@ fn run_video_generation(
     let mut encoder = enc_cmd
         .spawn()
         .map_err(|e| format!("failed to start MP4 encoder: {e}"))?;
+    let _ = tx.send(VideoProgressMsg::LiveMp4Path(mp4_path.clone()));
     let enc_stderr_handle = spawn_stderr_drain(encoder.stderr.take());
     let enc_stdin = encoder
         .stdin
@@ -993,10 +1115,15 @@ fn run_video_generation(
         .ok_or_else(|| "failed to capture encoder stdin".to_owned())?;
     let mut enc_writer = BufWriter::with_capacity(frame_bytes * 2, enc_stdin);
 
-    // Keep in-app playback RAM reasonable even for full 6,500+ frame videos at high resolution
-    let (preview_w, preview_h) = if expected_count.unwrap_or(1000) > 600 && grid_w.max(grid_h) > 128
-    {
-        scale_dims_to_max(grid_w, grid_h, 128, 16)
+    // Cap in-app scrubber preview resolution on long videos so 8 GB laptops stay memory-safe
+    // (the exported MP4 always encodes at full crisp grid resolution scaled to `output_size`).
+    let preview_cap = match expected_count.unwrap_or(1000) {
+        0..=600 => 384,
+        601..=2000 => 256,
+        _ => 192,
+    };
+    let (preview_w, preview_h) = if grid_w.max(grid_h) > preview_cap {
+        scale_dims_to_max(grid_w, grid_h, preview_cap, 16)
     } else {
         (grid_w, grid_h)
     };
@@ -1021,7 +1148,7 @@ fn run_video_generation(
     };
 
     let shared_gpu = if needs_gpu_solver {
-        SharedGpuEngine::try_new(
+        SharedGpuEngine::try_new_with_pacing(
             grid_w,
             grid_h,
             if config.chain_frames {
@@ -1030,6 +1157,7 @@ fn run_video_generation(
                 Some(&shared_gpu_src)
             },
             gpu_ctx,
+            Arc::clone(&config.desktop_friendly),
         )
     } else {
         None
@@ -1044,21 +1172,28 @@ fn run_video_generation(
     } else if !needs_gpu_solver {
         cpu_threads.clamp(2, 8)
     } else if let Some(gpu) = &shared_gpu {
-        gpu.recommended_worker_count()
+        gpu.recommended_worker_count_for(config.solver_mode)
     } else {
         (cpu_threads / 2).clamp(2, 6)
     }
     .min(expected_count.unwrap_or(u32::MAX).max(1) as usize)
     .max(1);
 
+    let has_ultra_swap = shared_gpu.as_ref().is_some_and(|g| g.has_ultra_fast_swap());
+    let enc_tag = hw_enc.tag();
+    let solver_tag = match config.solver_mode {
+        VideoSolverMode::UltraFastGpu if has_ultra_swap => "ultra-fast 100% GPU (~99% look)",
+        VideoSolverMode::CoarseToFine => "coarse-to-fine pyramid",
+        _ => config.solver_mode.label(),
+    };
     let mode_tag = if config.bad_apple_mode {
         if scaled_prox <= 0 {
-            "bad apple mode — exact 1D brightness sort"
+            format!("bad apple mode — exact 1D brightness sort{enc_tag}")
         } else {
-            "bad apple mode — brightness GPU + CPU"
+            format!("bad apple mode — {solver_tag}{enc_tag}")
         }
     } else {
-        config.solver_mode.label()
+        format!("{solver_tag}{enc_tag}")
     };
     let _ = tx.send(VideoProgressMsg::Status(format!(
         "solving {grid_w}x{grid_h} frames ({mode_tag}, {worker_count}x workers)...",
@@ -1066,7 +1201,7 @@ fn run_video_generation(
 
     // Dedicated background MP4 encoder writer thread so H.264 encoding overlaps with solving
     let internal_stop = Arc::new(AtomicBool::new(false));
-    let (enc_tx, enc_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+    let (enc_tx, enc_rx) = mpsc::sync_channel::<Vec<u8>>(32);
     let enc_stop = Arc::clone(&internal_stop);
     let enc_cancel = Arc::clone(cancel);
     let enc_thread = std::thread::spawn(move || -> Result<(), String> {
@@ -1151,6 +1286,7 @@ fn run_video_generation(
             let avg_ms = solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
             let _ = tx.send(VideoProgressMsg::FrameSolved {
                 frame_index: frame_idx,
+                backlog_frames: 0,
                 total_expected: expected_count,
                 source_frame_number: start_1based + frame_idx - 1,
                 preview_width: preview_w,
@@ -1193,18 +1329,29 @@ fn run_video_generation(
             using_gpu: bool,
         }
 
-        let chunk_size: usize =
-            if config.solver_mode == VideoSolverMode::FastVideo && needs_gpu_solver {
-                if let Some(total) = expected_count {
-                    ((total as usize) / worker_count).clamp(1, 8)
-                } else {
-                    8
+        let chunk_size: usize = if needs_gpu_solver {
+            match config.solver_mode {
+                VideoSolverMode::UltraFastGpu => {
+                    if let Some(total) = expected_count {
+                        ((total as usize) / worker_count).clamp(1, 16)
+                    } else {
+                        16
+                    }
                 }
-            } else {
-                2
-            };
-        let max_window_frames: u32 = ((worker_count * chunk_size * 2).max(16)) as u32;
-        let max_queued_chunks: usize = worker_count + 2;
+                VideoSolverMode::FastVideo | VideoSolverMode::CoarseToFine => {
+                    if let Some(total) = expected_count {
+                        ((total as usize) / worker_count).clamp(1, 12)
+                    } else {
+                        12
+                    }
+                }
+                VideoSolverMode::ExactOptimal => 2,
+            }
+        } else {
+            2
+        };
+        // No emitted-window backpressure cap on 32 GB RAM: workers never pause waiting on a slow frame!
+        let max_queued_chunks: usize = worker_count * 2 + 4;
 
         let work_queue = Arc::new((
             Mutex::new(WorkQueue {
@@ -1213,12 +1360,10 @@ fn run_video_generation(
             }),
             Condvar::new(),
         ));
-        let emitted_window = Arc::new((Mutex::new(0u32), Condvar::new()));
         let (result_tx, result_rx) = mpsc::channel::<SolvedFrame>();
 
         // Background Decoder Thread: streams decoded video frames into contiguous chunks
         let dec_queue = Arc::clone(&work_queue);
-        let dec_window = Arc::clone(&emitted_window);
         let dec_cancel = Arc::clone(cancel);
         let dec_stop = Arc::clone(&internal_stop);
         let dec_thread = std::thread::spawn(move || -> Result<(), String> {
@@ -1228,24 +1373,6 @@ fn run_video_generation(
             let mut cur_chunk: Vec<Vec<(u8, u8, u8)>> = Vec::with_capacity(chunk_size);
 
             loop {
-                if dec_cancel.load(Ordering::Relaxed) || dec_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // Backpressure so reorder buffer stays tiny even on 6,500+ frame videos
-                {
-                    let (lock, cvar) = &*dec_window;
-                    let mut emitted = lock.lock().unwrap();
-                    while seq.saturating_sub(*emitted) >= max_window_frames
-                        && !dec_cancel.load(Ordering::Relaxed)
-                        && !dec_stop.load(Ordering::Relaxed)
-                    {
-                        let (g, _) = cvar
-                            .wait_timeout(emitted, Duration::from_millis(25))
-                            .unwrap();
-                        emitted = g;
-                    }
-                }
                 if dec_cancel.load(Ordering::Relaxed) || dec_stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1411,7 +1538,9 @@ fn run_video_generation(
             }
             match result_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(solved) => {
+                    let solved_using_gpu = solved.using_gpu;
                     pending.insert(solved.seq, solved);
+                    let mut emitted_any = false;
                     while let Some(next_frame) = pending.remove(&frame_idx) {
                         if enc_tx.send(next_frame.solved_rgb).is_err() {
                             internal_stop.store(true, Ordering::Relaxed);
@@ -1419,23 +1548,33 @@ fn run_video_generation(
                         }
                         playback_frames.push(next_frame.preview_rgb.clone());
                         frame_idx += 1;
+                        emitted_any = true;
 
-                        {
-                            let (lock, cvar) = &*emitted_window;
-                            *lock.lock().unwrap() = frame_idx;
-                            cvar.notify_all();
-                        }
-
+                        let backlog = pending.len() as u32;
+                        let total_done = (frame_idx + backlog).max(1);
                         let avg_ms =
-                            solve_start.elapsed().as_secs_f32() * 1000.0 / frame_idx as f32;
+                            solve_start.elapsed().as_secs_f32() * 1000.0 / total_done as f32;
                         let _ = tx.send(VideoProgressMsg::FrameSolved {
                             frame_index: frame_idx,
+                            backlog_frames: backlog,
                             total_expected: expected_count,
                             source_frame_number: start_1based + frame_idx - 1,
                             preview_width: preview_w,
                             preview_height: preview_h,
                             preview_rgb: next_frame.preview_rgb,
                             using_gpu: next_frame.using_gpu,
+                            avg_ms_per_frame: avg_ms,
+                        });
+                    }
+                    if !emitted_any && !pending.is_empty() {
+                        let backlog = pending.len() as u32;
+                        let total_done = (frame_idx + backlog).max(1);
+                        let avg_ms =
+                            solve_start.elapsed().as_secs_f32() * 1000.0 / total_done as f32;
+                        let _ = tx.send(VideoProgressMsg::BacklogUpdate {
+                            backlog_frames: backlog,
+                            total_expected: expected_count,
+                            using_gpu: solved_using_gpu,
                             avg_ms_per_frame: avg_ms,
                         });
                     }
@@ -1451,11 +1590,6 @@ fn run_video_generation(
                 let (ql, qc) = &*work_queue;
                 ql.lock().unwrap().closed = true;
                 qc.notify_all();
-            }
-            {
-                let (wl, wc) = &*emitted_window;
-                let _g = wl.lock().unwrap();
-                wc.notify_all();
             }
             let _ = decoder.kill();
         }
@@ -1613,22 +1747,6 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
 
         let configs = [
             (
-                "128x96 Color FastVideo prox=2 (45-64)",
-                128u32,
-                2i64,
-                VideoSolverMode::FastVideo,
-                false,
-                FrameRange::Range { start: 45, end: 64 },
-            ),
-            (
-                "128x96 Color FastVideo prox=0 (45-54)",
-                128u32,
-                0i64,
-                VideoSolverMode::FastVideo,
-                false,
-                FrameRange::Range { start: 45, end: 54 },
-            ),
-            (
                 "128x96 BadApple FastVideo prox=2 (45-64)",
                 128u32,
                 2i64,
@@ -1637,23 +1755,70 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
                 FrameRange::Range { start: 45, end: 64 },
             ),
             (
-                "128x96 BadApple prox=0 (45-165)",
-                128u32,
-                0i64,
-                VideoSolverMode::FastVideo,
+                "256x192 BadApple UltraFastGpu prox=50 (450-499)",
+                256u32,
+                50i64,
+                VideoSolverMode::UltraFastGpu,
                 true,
                 FrameRange::Range {
-                    start: 45,
-                    end: 165,
+                    start: 450,
+                    end: 499,
                 },
             ),
             (
-                "256x192 BadApple FastVideo prox=2 (45-54)",
+                "256x192 BadApple UltraFastGpu prox=2 (450-499)",
                 256u32,
                 2i64,
+                VideoSolverMode::UltraFastGpu,
+                true,
+                FrameRange::Range {
+                    start: 450,
+                    end: 499,
+                },
+            ),
+            (
+                "384x288 BadApple UltraFastGpu prox=50 (450-499)",
+                384u32,
+                50i64,
+                VideoSolverMode::UltraFastGpu,
+                true,
+                FrameRange::Range {
+                    start: 450,
+                    end: 499,
+                },
+            ),
+            (
+                "512x384 BadApple UltraFastGpu prox=50 (450-499)",
+                512u32,
+                50i64,
+                VideoSolverMode::UltraFastGpu,
+                true,
+                FrameRange::Range {
+                    start: 450,
+                    end: 499,
+                },
+            ),
+            (
+                "256x192 BadApple FastVideo prox=50 (450-467)",
+                256u32,
+                50i64,
                 VideoSolverMode::FastVideo,
                 true,
-                FrameRange::Range { start: 45, end: 54 },
+                FrameRange::Range {
+                    start: 450,
+                    end: 467,
+                },
+            ),
+            (
+                "256x192 BadApple CoarseToFine prox=50 (450-467)",
+                256u32,
+                50i64,
+                VideoSolverMode::CoarseToFine,
+                true,
+                FrameRange::Range {
+                    start: 450,
+                    end: 467,
+                },
             ),
         ];
 
@@ -1673,6 +1838,7 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'badapple.mp4':
                 framing: VideoFraming::NativeAspect,
                 frame_range: range,
                 include_audio: true,
+                desktop_friendly: Arc::new(AtomicBool::new(false)),
             };
             let t0 = Instant::now();
             let consumer = std::thread::spawn(move || {

@@ -67,6 +67,7 @@ wgpu = { version = "25.0", features = ["webgl"] }
 
 [profile.release]
 opt-level = 3 # fast and small wasm
+lto = "thin"
 
 # Optimize all dependencies even in debug builds:
 [profile.dev.package."*"]

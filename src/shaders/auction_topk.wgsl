@@ -101,6 +101,14 @@ fn lt_u64(a: vec2<u32>, b: vec2<u32>) -> bool {
     return (a.y < b.y) || (a.y == b.y && a.x < b.x);
 }
 
+fn sub_u64_sat(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    if (lt_u64(a, b)) {
+        return vec2<u32>(0u, 0u);
+    }
+    let borrow = select(0u, 1u, a.x < b.x);
+    return vec2<u32>(a.x - b.x, a.y - b.y - borrow);
+}
+
 fn min_u64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     return select(b, a, lt_u64(a, b));
 }
@@ -220,7 +228,9 @@ fn main(
             let max_possible_d2 = grid_w * grid_w + grid_h * grid_h;
             var max_d2 = max_possible_d2;
             var r_max = max_dim;
-            let v_f = f32(v_bound.y) * 4294967296.0 + f32(v_bound.x);
+            let min_price = vec2<u32>(params._pad1, params._pad2);
+            let v_excess = sub_u64_sat(v_bound, min_price);
+            let v_f = f32(v_excess.y) * 4294967296.0 + f32(v_excess.x);
             let sp_w_bound = sqrt(v_f) * 1.0002 + 4.0;
             let d2_bound_f = sp_w_bound / f32(sw);
             if (d2_bound_f < f32(max_possible_d2)) {
